@@ -1,19 +1,20 @@
 """Forecast the fertile window from past cycles and the days observed so far.
 
-The forecast starts from the ovulation day of this person's earlier cycles, or
-from the training study when they have none. The fertile window is the six
-days ending on the predicted ovulation day. Measurements through today can
-move that date. Each signal learns, from the training participants, how many
-days it usually leads or lags ovulation, and how much to trust it.
+The forecast starts from a blend of this person's earlier ovulation days and
+the average of the other participants. With no finished cycle, it uses that
+average alone. The fertile window is the six days ending on the predicted
+ovulation day. Measurements through today can move that date. Each signal
+learns, from the training participants, how many days it usually leads or lags
+ovulation, and how much to trust it.
 
 Wearables only sees temperature, resting heart rate, and HRV. Wearables plus
 hormones also sees E3G, LH, and PdG. Neither one sees the rest of the open cycle.
 
 Training reads data/ with leave-one-participant-out. The person being scored
-is left out of the fit. Their own earlier finished cycles set the starting
-date for a later cycle and the shape of the expected hormone and wearable
-curves. The first cycle has no earlier curve, so it uses the other
-participants. For each day already reached, the last days through today raise
+is left out of the fit. Their own earlier finished cycles enter the starting
+date blend and supply the shape of the expected hormone and wearable curves.
+The first cycle has no earlier curve, so it uses the other participants. For
+each day already reached, the last days through today raise
 or lower that shape. A new day can move the curve.
 
 The same script fits a mixed-effects discrete-time survival forecast the same
@@ -115,8 +116,11 @@ def _fit_lopo(
     for number, held_out in enumerate(participants, start=1):
         print(f"Held-out participant {held_out} ({number} of {len(participants)})", flush=True)
         train, test, train_rows, test_rows = _split_one_participant(frame, rows, held_out)
-        models = fit_forecast_models(train_rows)
+        population, tau, _e3g_fill = _timing_prior(train)
+        models = fit_forecast_models(train_rows, shrink_tau=tau, population=population)
         predicted = predict_forecast(models, test_rows)
+        if number == 1:
+            _assert_blend_matches_survival_formula(test_rows, models["past cycles"]["fill"])
         template = signal_template(train)
         luteal_length = float(models["past cycles"]["fill"]["past_luteal_mean"])
         shapes = earlier_cycle_shapes(test)
@@ -212,9 +216,15 @@ def build_forecast_rows(frame: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def fit_forecast_models(rows: pd.DataFrame) -> dict[str, dict[str, object]]:
+def fit_forecast_models(
+    rows: pd.DataFrame,
+    shrink_tau: float,
+    population: float,
+) -> dict[str, dict[str, object]]:
     """Learn how far each signal sits from ovulation, and how much to trust it."""
     fill = _population_fill(rows)
+    fill["shrink_tau"] = float(shrink_tau)
+    fill["past_ovulation_mean"] = float(population)
     shifts = _signal_shifts(rows)
     models: dict[str, dict[str, object]] = {}
     for name, signals in SIGNAL_SETS.items():
@@ -431,7 +441,7 @@ def _predict_ovulation(
     shifts: dict[str, float],
     weights: np.ndarray,
 ) -> np.ndarray:
-    """Past-cycle ovulation day, plus the trained shift from each signal seen so far."""
+    """Blended ovulation day, plus the trained shift from each signal seen so far."""
     prior = _prior(rows, fill)
     if not signals:
         return prior
@@ -439,8 +449,33 @@ def _predict_ovulation(
 
 
 def _prior(rows: pd.DataFrame, fill: dict[str, float]) -> np.ndarray:
-    """This person's earlier ovulation days, or the training-study average."""
-    return rows["past_ovulation_mean"].fillna(fill["past_ovulation_mean"]).to_numpy(dtype=float)
+    """Blend earlier ovulation days with the training average. No finished cycle stays on the average."""
+    personal = rows["past_ovulation_mean"].to_numpy(dtype=float)
+    population = float(fill["past_ovulation_mean"])
+    counts = rows["n_past_ovulatory"].to_numpy(dtype=float)
+    tau = float(fill["shrink_tau"])
+    blended = (counts * personal + tau * population) / (counts + tau)
+    use_personal = np.isfinite(personal) & (counts > 0) & np.isfinite(blended)
+    prior = np.full(len(rows), population, dtype=float)
+    prior[use_personal] = blended[use_personal]
+    return prior
+
+
+def _assert_blend_matches_survival_formula(rows: pd.DataFrame, fill: dict[str, float]) -> None:
+    """A finished cycle is pulled toward the other participants. Cycle 1 stays on their average."""
+    first = rows[rows["n_past_ovulatory"] == 0].iloc[[0]]
+    if abs(float(_prior(first, fill)[0]) - float(fill["past_ovulation_mean"])) > 1e-6:
+        raise RuntimeError("The blended forecast moved cycle 1 off the other participants.")
+    later = rows[rows["n_past_ovulatory"] > 0]
+    if later.empty:
+        return
+    sample = later.iloc[[0]]
+    count = float(sample["n_past_ovulatory"].iloc[0])
+    personal = float(sample["past_ovulation_mean"].iloc[0])
+    population = float(fill["past_ovulation_mean"])
+    expected = (count * personal + float(fill["shrink_tau"]) * population) / (count + float(fill["shrink_tau"]))
+    if abs(float(_prior(sample, fill)[0]) - expected) > 1e-6:
+        raise RuntimeError("The ridge blend does not match the survival shrinkage formula.")
 
 
 def _deltas(

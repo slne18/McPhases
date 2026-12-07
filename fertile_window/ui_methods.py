@@ -966,6 +966,7 @@ def _render_forecast(
     st.caption(
         "More accurate for wearables than the survival forecast, and the source of the dashed curves. "
         "The person on screen was left out of training. The model was fit on the other participants and tested on this one. "
+        "The starting date blends this person's finished cycles with those participants. With no finished cycle, it uses their average alone. "
         "Solid lines are measurements through today. Dashed lines are the expected levels on the days still ahead. "
         "A finished cycle of this person supplies that shape. The first cycle uses the other participants."
     )
@@ -1047,7 +1048,8 @@ def _show_forecast_accuracy(directory: Path) -> None:
         return
     st.caption(
         f"{FORECAST_MODEL_NAME} scores, counted over every held-out cycle. "
-        "Each person was scored by a model trained on the others."
+        "Each person was scored by a model trained on the others. "
+        "The starting date blends a person's finished cycles with the other participants."
     )
     header = st.columns([2.4, 1, 1])
     header[1].markdown("**Wearables only**")
