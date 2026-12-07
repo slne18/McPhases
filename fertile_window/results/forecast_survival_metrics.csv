@@ -1,0 +1,7 @@
+feature_set,horizon,ovulatory_cycles,missed_windows,median_abs_error_days,median_signed_error_days
+survival wearable,day 3,42,0,5.0,5.0
+survival wearable,day 8,42,0,5.0,5.0
+survival wearable,day before ovulation,42,0,5.0,5.0
+survival hormones,day 3,42,0,2.0,-1.0
+survival hormones,day 8,42,0,2.0,0.0
+survival hormones,day before ovulation,42,0,0.0,0.0

@@ -60,19 +60,41 @@ def main() -> None:
     print(f"Wrote mock tables to {DATA_DIR}")
 
 
-def build_tables(rng: np.random.Generator) -> dict[str, pd.DataFrame]:
-    """Simulate 15 participants with 3 cycles each."""
+def write_unseen_test_data(directory: Path | None = None) -> Path:
+    """Write new participants, drawn with a different seed, for the forecast test."""
+    directory = Path(__file__).resolve().parent / "test_data" if directory is None else Path(directory)
+    tables = build_tables(
+        np.random.default_rng(99),
+        n_participants=6,
+        cycles_per_participant=3,
+        anovulatory={(2, 2)},
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, frame in tables.items():
+        frame.to_csv(directory / f"{name}.csv", index=False)
+    return directory
+
+
+def build_tables(
+    rng: np.random.Generator,
+    n_participants: int = N_PARTICIPANTS,
+    cycles_per_participant: int = CYCLES_PER_PARTICIPANT,
+    anovulatory: set[tuple[int, int]] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Simulate participants with several cycles each. Defaults match the training mock."""
+    if anovulatory is None:
+        anovulatory = ANOVULATORY
     hormones: list[dict[str, object]] = []
     heart_rate: list[dict[str, object]] = []
     temperature: list[dict[str, object]] = []
     hrv_rows: list[dict[str, object]] = []
     sleep_rows: list[dict[str, object]] = []
 
-    for participant_id in range(1, N_PARTICIPANTS + 1):
+    for participant_id in range(1, n_participants + 1):
         person = _sample_person(rng)
         day_in_study = 1
-        for cycle_number in range(1, CYCLES_PER_PARTICIPANT + 1):
-            cycle = _sample_cycle(rng, (participant_id, cycle_number) in ANOVULATORY)
+        for cycle_number in range(1, cycles_per_participant + 1):
+            cycle = _sample_cycle(rng, (participant_id, cycle_number) in anovulatory)
             for cycle_day in range(1, cycle["length"] + 1):
                 phase = _phase(cycle_day, cycle)
                 readings = {

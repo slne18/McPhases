@@ -14,6 +14,9 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 ALERT_THRESHOLD = 0.5
+DISPLAY_MODEL = "lightgbm"
+DISPLAY_MODEL_NAME = "LightGBM, leave-one-participant-out"
+FORECAST_MODEL_NAME = "Ridge regression, leave-one-participant-out"
 PLOTTED_COLUMNS = ["e3g", "lh", "pdg", "skin_temp_z", "rhr_z", "hrv_z"]
 WINDOW_COLORS = {
     "wearable": "#4c78a8",
@@ -78,15 +81,15 @@ def launch_cycle_dashboard(results_dir: str | Path | None = None, start_server: 
 
 
 def prepare_tables(view: pd.DataFrame, predictions: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Cast ids to text and keep one causal-filter probability per day and feature set."""
+    """Cast ids to text and keep one LightGBM probability per day and feature set."""
     view = view.copy()
     predictions = predictions.copy()
     for frame in (view, predictions):
         frame["participant_id"] = frame["participant_id"].map(_id_text)
         frame["cycle_id"] = frame["cycle_id"].map(_id_text)
         frame["cycle_day"] = frame["cycle_day"].astype(int)
-    causal = predictions[predictions["model"] == "causal_filter"].copy()
-    return view, causal
+    chosen = predictions[predictions["model"] == DISPLAY_MODEL].copy()
+    return view, chosen
 
 
 def accuracy_comparison(metrics: pd.DataFrame, separation: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -149,13 +152,49 @@ def accuracy_comparison(metrics: pd.DataFrame, separation: pd.DataFrame | None =
     return pd.DataFrame(rows)
 
 
+def forecast_accuracy_comparison(
+    metrics: pd.DataFrame,
+    predictions: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Plain-language ovulation-day errors for wearables only against wearables plus hormones."""
+    rows: list[dict[str, str]] = []
+    horizons = (
+        ("day 3", "Day 3"),
+        ("day 8", "Day 8"),
+        ("day before ovulation", "Day before ovulation"),
+    )
+    for horizon, label in horizons:
+        wearable = _forecast_metric(metrics, "wearable", horizon)
+        hormones = _forecast_metric(metrics, "multimodal", horizon)
+        if wearable is None or hormones is None:
+            continue
+        rows.append(
+            _comparison_row(
+                f"{label}, typical miss",
+                _miss_phrase(wearable["median_abs_error_days"]),
+                _miss_phrase(hormones["median_abs_error_days"]),
+                "Median days from the predicted ovulation day to the true one. Lower is better.",
+            )
+        )
+        if predictions is not None and not predictions.empty:
+            rows.append(
+                _comparison_row(
+                    f"{label}, within 1 day",
+                    _forecast_within_one(predictions, "wearable", horizon),
+                    _forecast_within_one(predictions, "multimodal", horizon),
+                    "Share of ovulatory cycles whose predicted ovulation day landed within one day. Higher is better.",
+                )
+            )
+    return pd.DataFrame(rows)
+
+
 def _metric_row(table: pd.DataFrame | None, feature_set: str) -> pd.Series | None:
-    """Pick the smoothed causal-filter row for one feature set."""
+    """Pick the LightGBM row for one feature set."""
     if table is None or table.empty or "feature_set" not in table.columns:
         return None
     rows = table[table["feature_set"] == feature_set]
     if "model" in rows.columns:
-        rows = rows[rows["model"] == "causal_filter"]
+        rows = rows[rows["model"] == DISPLAY_MODEL]
     if rows.empty:
         return None
     return rows.iloc[0]
@@ -245,6 +284,175 @@ def describe_windows(
         f"Green row, true window: {phrase(true_spans, true_note)}. "
         f"Yellow row, wearables + hormones: {phrase(hormone_spans, hormone_note)}."
     )
+
+
+def prepare_forecast_tables(
+    predictions: pd.DataFrame,
+    trajectories: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Cast ids to text and keep the ridge wearables-only and wearables-plus-hormones forecasts."""
+    kept = _cast_forecast_ids(predictions)
+    curves = _cast_forecast_ids(trajectories)
+    kept = kept[kept["feature_set"].isin(["wearable", "multimodal"])].copy()
+    curves = curves[curves["feature_set"].isin(["wearable", "multimodal"])].copy()
+    return kept, curves
+
+
+def forecast_window(
+    predictions: pd.DataFrame,
+    participant_id: str,
+    cycle_id: str,
+    feature_set: str,
+    day: int,
+) -> tuple[int, int] | None:
+    """Fertile window predicted on one day. The window is the six days ending on the predicted ovulation day."""
+    subset = predictions[
+        (predictions["participant_id"] == participant_id)
+        & (predictions["cycle_id"] == cycle_id)
+        & (predictions["feature_set"] == feature_set)
+        & (predictions["cycle_day"] == day)
+    ]
+    if subset.empty:
+        return None
+    item = subset.iloc[0]
+    if pd.isna(item["predicted_window_start"]) or pd.isna(item["predicted_window_end"]):
+        return None
+    start = max(1, int(round(float(item["predicted_window_start"]))))
+    end = int(round(float(item["predicted_window_end"])))
+    if end < start:
+        return None
+    return start, end
+
+
+def forecast_certainty(
+    predictions: pd.DataFrame,
+    participant_id: str,
+    feature_set: str,
+    day: int,
+) -> str:
+    """Share of other held-out cycles whose ovulation day was within one day, at this cycle day."""
+    rows = predictions[
+        (predictions["feature_set"] == feature_set)
+        & (predictions["cycle_day"] == day)
+        & (predictions["has_window"] == 1)
+        & (predictions["participant_id"] != participant_id)
+    ]
+    if rows.empty:
+        return "No other held-out cycle at this day."
+    error = (rows["predicted_ovulation_day"] - rows["ovulation_day"]).abs()
+    within = float((error <= 1).mean())
+    typical = float(error.median())
+    amount = f"{typical:.0f}" if typical.is_integer() else f"{typical:.1f}"
+    unit = "day" if typical == 1 else "days"
+    return f"Within 1 day on {within:.0%} of other cycles. Typical miss {amount} {unit}."
+
+
+def describe_forecast(
+    current_day: int,
+    wearable_span: tuple[int, int] | None,
+    hormone_span: tuple[int, int] | None,
+    true_spans: list[tuple[int, int]],
+) -> str:
+    """Name the day, the two forecast windows, and the labeled window."""
+    truth = format_spans(true_spans) if true_spans else "none"
+    return (
+        f"Day {current_day}. Dashed lines are the expected levels after today, using this person's earlier cycle when there is one. "
+        f"Blue window, wearables only: {_span_text(wearable_span)}. "
+        f"Yellow window, wearables + hormones: {_span_text(hormone_span)}. "
+        f"Green window, true window: {truth}."
+    )
+
+
+def build_forecast_figure(
+    days: list[int],
+    observed: dict[str, list[float | None]],
+    wearable_forecast: dict[str, list[float | None]],
+    hormone_forecast: dict[str, list[float | None]],
+    current_day: int,
+    wearable_spans: list[tuple[int, int]],
+    true_spans: list[tuple[int, int]],
+    hormone_spans: list[tuple[int, int]],
+) -> go.Figure:
+    """Plot measurements through today as solid lines and both forecasts after today as dashed lines."""
+    figure = make_subplots(
+        rows=5,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.045,
+        row_heights=[0.16, 0.16, 0.16, 0.24, 0.28],
+        subplot_titles=(
+            "E3G (ng/mL)",
+            "LH (mIU/mL)",
+            "PdG (µg/mL)",
+            "Wearables (within-person z-score)",
+            "Forecast fertile windows",
+        ),
+    )
+    panels = (
+        ("e3g", 1, "Day %{x}<br>E3G %{y:.1f} ng/mL<extra></extra>"),
+        ("lh", 2, "Day %{x}<br>LH %{y:.1f} mIU/mL<extra></extra>"),
+        ("pdg", 3, "Day %{x}<br>PdG %{y:.2f} µg/mL<extra></extra>"),
+        ("skin_temp_z", 4, "Day %{x}<br>Skin temperature z %{y:.2f}<extra></extra>"),
+        ("rhr_z", 4, "Day %{x}<br>Resting heart rate z %{y:.2f}<extra></extra>"),
+        ("hrv_z", 4, "Day %{x}<br>HRV z %{y:.2f}<extra></extra>"),
+    )
+    for column, row, hover in panels:
+        _add_series(
+            figure,
+            days,
+            observed.get(column, [None] * len(days)),
+            LINE_NAMES[column],
+            LINE_COLORS[column],
+            row,
+            hover,
+            markers=row < 4,
+        )
+    forecasts = (
+        (wearable_forecast, "Wearables only forecast", WINDOW_COLORS["wearable"]),
+        (hormone_forecast, "Wearables + hormones forecast", WINDOW_COLORS["hormones"]),
+    )
+    for column, row, _hover in panels:
+        for values, name, color in forecasts:
+            _add_series(
+                figure,
+                days,
+                values.get(column, [None] * len(days)),
+                name,
+                color,
+                row,
+                f"Day %{{x}}<br>{name}<br>{LINE_NAMES[column]} %{{y:.1f}}<extra></extra>",
+                markers=False,
+                dash="dash",
+                showlegend=column == "e3g",
+            )
+    _add_window_lanes(
+        figure,
+        days,
+        wearable_spans,
+        true_spans,
+        hormone_spans,
+        {
+            "Wearables only": None if wearable_spans else "No forecast for this day",
+            "True window": None if true_spans else "No ovulation, so no true window",
+            "Wearables + hormones": None if hormone_spans else "No forecast for this day",
+        },
+        panel=5,
+    )
+    for row in range(1, 6):
+        figure.add_vline(x=current_day, line_width=1, line_dash="dot", line_color="rgba(238,242,255,0.55)", row=row, col=1)
+    figure.update_xaxes(title_text="Cycle day", dtick=2, automargin=True, row=5, col=1)
+    figure.update_yaxes(categoryorder="array", categoryarray=list(WINDOW_LANES), row=5, col=1)
+    figure.update_layout(
+        height=980,
+        template="plotly_white",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="top", y=-0.08, x=0),
+        margin=dict(l=150, r=24, t=48, b=80),
+        title=f"Day {current_day}",
+        barmode="overlay",
+    )
+    _apply_chart_theme(figure)
+    return figure
 
 
 def highest_score(
@@ -403,7 +611,7 @@ def build_cycle_figure(
     _mark_closest_miss(figure, days, wearable_probability, WINDOW_COLORS["wearable"])
     _mark_closest_miss(figure, days, multimodal_probability, WINDOW_COLORS["hormones"])
     for row in range(1, 7):
-        figure.add_vline(x=current_day, line_width=1, line_dash="dot", line_color="#222222", row=row, col=1)
+        figure.add_vline(x=current_day, line_width=1, line_dash="dot", line_color="rgba(238,242,255,0.55)", row=row, col=1)
     figure.update_xaxes(title_text="Cycle day", dtick=2, automargin=True, row=6, col=1)
     figure.update_yaxes(range=[-0.05, 1.05], row=5, col=1)
     figure.update_yaxes(
@@ -421,14 +629,16 @@ def build_cycle_figure(
         title=f"Day {current_day}",
         barmode="overlay",
     )
+    _apply_chart_theme(figure)
     return figure
 
 
 def _render(directory: Path) -> None:
-    """Draw the participant, cycle, and cycle-day controls from the saved tables."""
-    st.set_page_config(page_title="Is today a fertile day?", layout="wide")
-    st.title("Is today a fertile day?")
-    st.caption("The cursor marks one day. Its score uses only the measurements collected through that day.")
+    """Draw the same-day check or the window forecast from the saved tables."""
+    st.set_page_config(page_title="Fertile window", layout="wide", initial_sidebar_state="expanded")
+    if "page" not in st.session_state:
+        st.session_state["page"] = "same_day"
+    _render_header(st.session_state["page"])
     view_path = directory / "cycle_view.csv"
     prediction_path = directory / "predictions.csv"
     if not view_path.exists() or not prediction_path.exists():
@@ -441,7 +651,7 @@ def _render(directory: Path) -> None:
         prediction_path.stat().st_mtime,
     )
     if view.empty or predictions.empty:
-        st.error("The saved results have no causal-filter probabilities. Run python main.py again.")
+        st.error(f"The saved results have no {DISPLAY_MODEL_NAME} probabilities. Run python main.py again.")
         return
     participants = _sorted_ids(view["participant_id"])
     with st.sidebar:
@@ -466,10 +676,238 @@ def _render(directory: Path) -> None:
             value=default_day,
             key=f"day-{participant}-{cycle_id}",
         )
-        st.caption("Move the cursor. The whole cycle stays on the chart.")
+        if st.session_state["page"] == "forecast":
+            st.caption("Move the cursor. Solid lines stop at that day. Dashed lines are the forecast after it.")
+        else:
+            st.caption("Move the cursor. The whole cycle stays on the chart.")
     days = [int(day) for day in cycle["cycle_day"].tolist()]
     if current_day not in days:
         current_day = max(day for day in days if day <= current_day)
+    if st.session_state["page"] == "forecast":
+        _render_forecast(directory, participant, cycle_id, cycle, days, current_day)
+        return
+    _render_same_day(cycle, predictions, participant, cycle_id, days, current_day, cycle_length)
+
+
+def _render_header(page: str) -> None:
+    """Draw the top bar. The active view is marked, and the other view is one click away."""
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500&display=swap');
+        header[data-testid="stHeader"] { display: none; }
+        html, body, .stApp, [data-testid="stAppViewContainer"],
+        [data-testid="stMain"], [data-testid="stMainBlockContainer"] {
+            background: #222124;
+            color: #eef2ff;
+            font-family: Outfit, "Avenir Next", "Segoe UI", sans-serif;
+        }
+        h1, h2, h3, [data-testid="stMarkdown"] p, [data-testid="stMarkdown"] li {
+            font-family: Outfit, "Avenir Next", "Segoe UI", sans-serif;
+            color: #eef2ff;
+        }
+        h1 { font-weight: 300 !important; letter-spacing: -0.03em; font-size: 2.6rem !important; }
+        h2 { font-weight: 400 !important; letter-spacing: 0.04em; font-size: 0.95rem !important; text-transform: uppercase; color: #b7b4c2 !important; }
+        [data-testid="stCaptionContainer"] p { color: #9d9aab; font-size: 0.95rem; line-height: 1.5; }
+        [data-testid="stMetric"] {
+            background: #2a292d;
+            border: 1px solid rgba(238, 242, 255, 0.08);
+            border-radius: 18px;
+            padding: 14px 16px 10px 16px;
+        }
+        [data-testid="stMetricLabel"],
+        [data-testid="stMetricLabel"] * {
+            color: #b7b4c2;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            font-size: 0.72rem;
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: unset !important;
+            line-height: 1.35;
+        }
+        [data-testid="stMetricValue"],
+        [data-testid="stMetricValue"] * {
+            font-weight: 300 !important;
+            font-size: 1.45rem !important;
+            line-height: 1.2 !important;
+            color: #eef2ff;
+            white-space: normal !important;
+            overflow: visible !important;
+            text-overflow: clip !important;
+        }
+        [data-testid="stMetricCaption"] { color: #9d9aab; }
+        [data-baseweb="select"] > div {
+            background: #2a292d !important;
+            border-color: rgba(238, 242, 255, 0.14) !important;
+            border-radius: 12px !important;
+        }
+        [data-testid="stSlider"] [role="group"] > div > div:first-child {
+            filter: grayscale(1) brightness(2.3);
+        }
+        [data-testid="stSlider"] [role="group"] > div > div:nth-child(2) {
+            background: #eef2ff !important;
+        }
+        section[data-testid="stSidebar"] {
+            top: 72px;
+            height: calc(100vh - 72px);
+            background: #1c1b1e;
+            border-right: 1px solid rgba(238, 242, 255, 0.08);
+        }
+        section[data-testid="stSidebar"] .stButton button {
+            background: transparent;
+            color: #eef2ff;
+            border: 1px solid rgba(238, 242, 255, 0.28);
+            border-radius: 999px;
+        }
+        section[data-testid="stSidebar"] label, section[data-testid="stSidebar"] p { color: #eef2ff; }
+        .st-key-topnav {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            z-index: 1000002;
+            background: #222124;
+            border-bottom: 1px solid rgba(238, 242, 255, 0.1);
+            padding: 10px 32px 6px 32px;
+        }
+        .st-key-topnav .brand {
+            font-family: Outfit, "Avenir Next", sans-serif;
+            font-weight: 400;
+            font-size: 22px;
+            letter-spacing: -0.03em;
+            color: #eef2ff;
+            margin: 8px 0 0 0;
+        }
+        .st-key-topnav [data-testid="stBaseButton-primary"],
+        .st-key-topnav [data-testid="stBaseButton-secondary"] {
+            background: transparent;
+            border: none;
+            border-radius: 0;
+            box-shadow: none;
+            font-family: Outfit, "Avenir Next", sans-serif;
+            font-weight: 400;
+            font-size: 16px;
+            padding-left: 0;
+            padding-right: 0;
+        }
+        .st-key-topnav [data-testid="stBaseButton-primary"] {
+            color: #eef2ff;
+            border-bottom: 1px solid #eef2ff;
+        }
+        .st-key-topnav [data-testid="stBaseButton-secondary"] { color: #9d9aab; }
+        [data-testid="stMainBlockContainer"] { padding-top: 5.5rem; }
+        [data-testid="stDialog"] {
+            background: #2a292d;
+            color: #eef2ff;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    with st.container(key="topnav"):
+        brand, same_day, forecast, _space = st.columns([1.6, 1.25, 1.35, 3])
+        brand.markdown('<p class="brand">Fertile window</p>', unsafe_allow_html=True)
+        if same_day.button(
+            "Same-day check",
+            type="primary" if page == "same_day" else "secondary",
+            key="nav-same-day",
+        ):
+            if page != "same_day":
+                st.session_state["page"] = "same_day"
+                st.rerun()
+        if forecast.button(
+            "Window forecast",
+            type="primary" if page == "forecast" else "secondary",
+            key="nav-forecast",
+        ):
+            if page != "forecast":
+                st.session_state["page"] = "forecast"
+                st.rerun()
+
+
+def _apply_chart_theme(figure: go.Figure) -> None:
+    """Match the chart to the dark page: soft type, faint grid, no white panel."""
+    figure.update_layout(
+        paper_bgcolor="#222124",
+        plot_bgcolor="#222124",
+        font=dict(family="Outfit, Avenir Next, sans-serif", color="#eef2ff", size=13),
+        title_font=dict(family="Outfit, Avenir Next, sans-serif", color="#eef2ff", size=18),
+        legend=dict(font=dict(color="#eef2ff")),
+    )
+    figure.update_annotations(font=dict(family="Outfit, Avenir Next, sans-serif", color="#b7b4c2", size=12))
+    figure.update_xaxes(
+        gridcolor="rgba(238,242,255,0.08)",
+        zerolinecolor="rgba(238,242,255,0.12)",
+        linecolor="rgba(238,242,255,0.16)",
+        tickfont=dict(color="#b7b4c2"),
+        title_font=dict(color="#b7b4c2"),
+    )
+    figure.update_yaxes(
+        gridcolor="rgba(238,242,255,0.08)",
+        zerolinecolor="rgba(238,242,255,0.12)",
+        linecolor="rgba(238,242,255,0.16)",
+        tickfont=dict(color="#b7b4c2"),
+        title_font=dict(color="#b7b4c2"),
+    )
+
+
+def _forecast_metric(table: pd.DataFrame, feature_set: str, horizon: str) -> pd.Series | None:
+    """Pick one ridge forecast row for a feature set and a moment in the cycle."""
+    if table.empty or "feature_set" not in table.columns or "horizon" not in table.columns:
+        return None
+    rows = table[(table["feature_set"] == feature_set) & (table["horizon"] == horizon)]
+    if rows.empty:
+        return None
+    return rows.iloc[0]
+
+
+def _miss_phrase(value: object) -> str:
+    """Render a median ovulation-day miss as days."""
+    number = float(value)
+    if math.isnan(number):
+        return "—"
+    amount = f"{number:.0f}" if number.is_integer() else f"{number:.1f}"
+    unit = "day" if number == 1 else "days"
+    return f"{amount} {unit}"
+
+
+def _forecast_within_one(predictions: pd.DataFrame, feature_set: str, horizon: str) -> str:
+    """Share of ovulatory cycles whose forecast at this horizon is within one day."""
+    group = predictions[predictions["feature_set"] == feature_set]
+    if horizon == "day 3":
+        chosen = group[group["cycle_day"] == 3]
+    elif horizon == "day 8":
+        chosen = group[group["cycle_day"] == 8]
+    elif horizon == "day before ovulation":
+        chosen = group[group["ovulation_day"].notna() & (group["cycle_day"] == group["ovulation_day"] - 1)]
+    else:
+        return "—"
+    chosen = chosen[chosen["has_window"] == 1].drop_duplicates(["participant_id", "cycle_id"])
+    if chosen.empty:
+        return "—"
+    error = (chosen["predicted_ovulation_day"] - chosen["ovulation_day"]).abs()
+    return f"{float((error <= 1).mean()):.0%}"
+
+
+def _render_same_day(
+    cycle: pd.DataFrame,
+    predictions: pd.DataFrame,
+    participant: str,
+    cycle_id: str,
+    days: list[int],
+    current_day: int,
+    cycle_length: int,
+) -> None:
+    """Draw the same-day fertile call. The score on the cursor uses measurements through that day."""
+    st.title("Same-day check")
+    st.markdown("**Is today a fertile day?**")
+    st.markdown(f"**Model: {DISPLAY_MODEL_NAME}**")
+    st.caption(
+        "Best of the three models trained, by missed fertile days and F2. "
+        "The person on screen was left out of training. The model was fit on the other participants "
+        "and tested on this one. The cursor marks one day. Its score uses only the measurements collected through that day."
+    )
     series = {column: [_plot_value(value) for value in cycle[column].tolist()] for column in PLOTTED_COLUMNS}
     wearable_probability, _wearable_std = _aligned_probability(days, predictions, participant, cycle_id, "wearable")
     multimodal_probability, _hormone_std = _aligned_probability(days, predictions, participant, cycle_id, "multimodal")
@@ -513,10 +951,113 @@ def _render(directory: Path) -> None:
     )
 
 
+def _render_forecast(
+    directory: Path,
+    participant: str,
+    cycle_id: str,
+    cycle: pd.DataFrame,
+    days: list[int],
+    current_day: int,
+) -> None:
+    """Draw the ridge forecast for the selected person and day."""
+    st.title("Window forecast")
+    st.markdown("**When is the fertile window?**")
+    st.markdown(f"**Model: {FORECAST_MODEL_NAME}**")
+    st.caption(
+        "More accurate for wearables than the survival forecast, and the source of the dashed curves. "
+        "The person on screen was left out of training. The model was fit on the other participants and tested on this one. "
+        "Solid lines are measurements through today. Dashed lines are the expected levels on the days still ahead. "
+        "A finished cycle of this person supplies that shape. The first cycle uses the other participants."
+    )
+    forecast_path = directory / "forecast_predictions.csv"
+    trajectory_path = directory / "forecast_trajectories.csv"
+    if not forecast_path.exists() or not trajectory_path.exists():
+        st.error("Missing the forecast. Run python forecast.py, then open this page again.")
+        return
+    forecast, trajectories = _read_forecast_tables(
+        str(forecast_path),
+        str(trajectory_path),
+        forecast_path.stat().st_mtime,
+        trajectory_path.stat().st_mtime,
+    )
+    if forecast.empty:
+        st.error(f"The saved forecast has no {FORECAST_MODEL_NAME} rows. Run python forecast.py again.")
+        return
+    ovulation_values = cycle["ovulation_day"].dropna()
+    ovulation_day = int(ovulation_values.iloc[0]) if not ovulation_values.empty else None
+    wearable_span = forecast_window(forecast, participant, cycle_id, "wearable", current_day)
+    hormone_span = forecast_window(forecast, participant, cycle_id, "multimodal", current_day)
+    truth_spans = true_window_spans(ovulation_day)
+    axis = _forecast_axis(days, trajectories, participant, cycle_id, current_day, [wearable_span, hormone_span])
+    observed = {
+        column: _observed_through_today(axis, days, [_plot_value(value) for value in cycle[column].tolist()], current_day)
+        for column in PLOTTED_COLUMNS
+    }
+    wearable_forecast = _forecast_curves(axis, trajectories, participant, cycle_id, "wearable", current_day, observed)
+    hormone_forecast = _forecast_curves(axis, trajectories, participant, cycle_id, "multimodal", current_day, observed)
+    st.write(describe_forecast(current_day, wearable_span, hormone_span, truth_spans))
+    columns = st.columns(3)
+    columns[0].metric("Wearables only", _span_text(wearable_span))
+    columns[0].caption(forecast_certainty(forecast, participant, "wearable", current_day))
+    columns[1].metric("Wearables + hormones", _span_text(hormone_span))
+    columns[1].caption(forecast_certainty(forecast, participant, "multimodal", current_day))
+    columns[2].metric("True window", _span_text(truth_spans[0] if truth_spans else None))
+    columns[2].caption("Labeled from the LH surge and the PdG rise." if truth_spans else "No ovulation, so no true window.")
+    figure = build_forecast_figure(
+        axis,
+        observed,
+        wearable_forecast,
+        hormone_forecast,
+        current_day,
+        [wearable_span] if wearable_span else [],
+        truth_spans,
+        [hormone_span] if hormone_span else [],
+    )
+    st.plotly_chart(figure, width="stretch")
+    st.caption(
+        "Blue dashes follow the wearables-only forecast. Yellow dashes follow wearables plus hormones. "
+        "Each window is the six days ending on the ovulation day predicted from measurements through today. "
+        "The certainty is how often that forecast, on this cycle day, landed within one day for the other participants."
+    )
+
+
 @st.dialog("All cycles scores", width="large")
 def _open_accuracy(directory: Path) -> None:
-    """Open the all-cycle comparison in its own window."""
+    """Open the all-cycle comparison for the view selected in the header."""
+    if st.session_state.get("page") == "forecast":
+        _show_forecast_accuracy(directory)
+        return
     _show_accuracy(directory)
+
+
+def _show_forecast_accuracy(directory: Path) -> None:
+    """Show how the two forecasts compare across every held-out cycle."""
+    metrics_path = directory / "forecast_metrics.csv"
+    if not metrics_path.exists():
+        st.info("No saved forecast comparison yet. Run python forecast.py, then open this again.")
+        return
+    prediction_path = directory / "forecast_predictions.csv"
+    metrics = _read_csv(str(metrics_path), metrics_path.stat().st_mtime)
+    predictions = (
+        _read_csv(str(prediction_path), prediction_path.stat().st_mtime) if prediction_path.exists() else None
+    )
+    table = forecast_accuracy_comparison(metrics, predictions)
+    if table.empty:
+        st.info(f"The saved forecast has no {FORECAST_MODEL_NAME} scores. Run python forecast.py again.")
+        return
+    st.caption(
+        f"{FORECAST_MODEL_NAME} scores, counted over every held-out cycle. "
+        "Each person was scored by a model trained on the others."
+    )
+    header = st.columns([2.4, 1, 1])
+    header[1].markdown("**Wearables only**")
+    header[2].markdown("**Wearables + hormones**")
+    for record in table.to_dict("records"):
+        row = st.columns([2.4, 1, 1])
+        row[0].markdown(f"**{record['Measure']}**")
+        row[0].caption(record["How to read it"])
+        row[1].markdown(f"**{record['Wearables only']}**")
+        row[2].markdown(f"**{record['Wearables + hormones']}**")
 
 
 def _show_accuracy(directory: Path) -> None:
@@ -532,10 +1073,11 @@ def _show_accuracy(directory: Path) -> None:
     )
     table = accuracy_comparison(metrics, separation)
     if table.empty:
-        st.info("The saved comparison has no smoothed scores. Run python main.py again.")
+        st.info(f"The saved comparison has no {DISPLAY_MODEL_NAME} scores. Run python main.py again.")
         return
     st.caption(
-        "Same smoothed scores as the chart, counted over every cycle. A day is called fertile at 0.5."
+        f"{DISPLAY_MODEL_NAME} scores, the same model as the chart, counted over every held-out cycle. "
+        "Each person was scored by a model trained on the others. A day is called fertile at 0.5."
     )
     header = st.columns([2.4, 1, 1])
     header[1].markdown("**Wearables only**")
@@ -565,6 +1107,107 @@ def _read_saved_tables(
     """Load the two result tables. The modification times refresh the cache."""
     _ = (view_mtime, prediction_mtime)
     return prepare_tables(pd.read_csv(view_path), pd.read_csv(prediction_path))
+
+
+@st.cache_data
+def _read_forecast_tables(
+    prediction_path: str,
+    trajectory_path: str,
+    prediction_mtime: float,
+    trajectory_mtime: float,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load the ridge forecast and its expected curves. The modification times refresh the cache."""
+    _ = (prediction_mtime, trajectory_mtime)
+    return prepare_forecast_tables(pd.read_csv(prediction_path), pd.read_csv(trajectory_path))
+
+
+def _cast_forecast_ids(frame: pd.DataFrame) -> pd.DataFrame:
+    """Cast participant and cycle ids to text and cycle days to integers."""
+    copied = frame.copy()
+    copied["participant_id"] = copied["participant_id"].map(_id_text)
+    copied["cycle_id"] = copied["cycle_id"].map(_id_text)
+    copied["cycle_day"] = copied["cycle_day"].astype(int)
+    if "as_of_day" in copied.columns:
+        copied["as_of_day"] = copied["as_of_day"].astype(int)
+    return copied
+
+
+def _span_text(span: tuple[int, int] | None) -> str:
+    """Render one inclusive day span, or a dash when there is none."""
+    if span is None:
+        return "—"
+    start, end = span
+    return str(start) if start == end else f"{start}–{end}"
+
+
+def _forecast_axis(
+    cycle_days: list[int],
+    trajectories: pd.DataFrame,
+    participant_id: str,
+    cycle_id: str,
+    as_of: int,
+    spans: list[tuple[int, int] | None],
+) -> list[int]:
+    """Cover the observed cycle and any forecast day still ahead of the cursor."""
+    subset = trajectories[
+        (trajectories["participant_id"] == participant_id)
+        & (trajectories["cycle_id"] == cycle_id)
+        & (trajectories["as_of_day"] == as_of)
+    ]
+    last = max(cycle_days) if cycle_days else as_of
+    if not subset.empty:
+        last = max(last, int(subset["cycle_day"].max()))
+    for span in spans:
+        if span is not None:
+            last = max(last, span[1])
+    first = min(cycle_days) if cycle_days else 1
+    return list(range(first, last + 1))
+
+
+def _observed_through_today(
+    axis: list[int],
+    cycle_days: list[int],
+    values: list[float | None],
+    current_day: int,
+) -> list[float | None]:
+    """Keep measurements on or before the cursor and leave the days ahead empty."""
+    lookup = dict(zip(cycle_days, values))
+    return [lookup.get(day) if day <= current_day else None for day in axis]
+
+
+def _forecast_curves(
+    axis: list[int],
+    trajectories: pd.DataFrame,
+    participant_id: str,
+    cycle_id: str,
+    feature_set: str,
+    as_of: int,
+    observed: dict[str, list[float | None]],
+) -> dict[str, list[float | None]]:
+    """Expected level on each day after the cursor, joined to today's measurement."""
+    subset = trajectories[
+        (trajectories["participant_id"] == participant_id)
+        & (trajectories["cycle_id"] == cycle_id)
+        & (trajectories["feature_set"] == feature_set)
+        & (trajectories["as_of_day"] == as_of)
+    ]
+    curves: dict[str, list[float | None]] = {}
+    today_index = axis.index(as_of) if as_of in axis else None
+    for column in PLOTTED_COLUMNS:
+        lookup = {
+            int(day): _plot_value(value)
+            for day, value in zip(subset["cycle_day"], subset[column])
+        } if column in subset.columns else {}
+        values: list[float | None] = []
+        for day in axis:
+            if day < as_of:
+                values.append(None)
+            elif day == as_of:
+                values.append(observed[column][today_index] if today_index is not None else None)
+            else:
+                values.append(lookup.get(day))
+        curves[column] = values
+    return curves
 
 
 def _results_directory(results_dir: str | Path | None) -> Path:
@@ -649,8 +1292,12 @@ def _add_series(
     hover: str,
     markers: bool,
     showlegend: bool = True,
+    dash: str | None = None,
 ) -> None:
-    """Add one solid line. Missing values stay as gaps."""
+    """Add one line. Missing values stay as gaps. A dash draws a forecast."""
+    line = dict(color=color, width=2)
+    if dash:
+        line["dash"] = dash
     figure.add_trace(
         go.Scatter(
             x=days,
@@ -659,7 +1306,7 @@ def _add_series(
             name=name,
             legendgroup=name,
             showlegend=showlegend,
-            line=dict(color=color, width=2),
+            line=line,
             marker=dict(size=5),
             hovertemplate=hover,
             connectgaps=False,
@@ -725,6 +1372,7 @@ def _add_window_lanes(
     true_spans: list[tuple[int, int]],
     hormone_spans: list[tuple[int, int]],
     lane_notes: dict[str, str | None],
+    panel: int = 6,
 ) -> None:
     """Draw each fertile window on its own row so the colors never blend."""
     lanes = (
@@ -736,7 +1384,7 @@ def _add_window_lanes(
     for lane, color, spans in lanes:
         figure.add_trace(
             go.Scatter(x=[None], y=[lane], mode="markers", marker_opacity=0, hoverinfo="skip", showlegend=False),
-            row=6,
+            row=panel,
             col=1,
         )
         note = lane_notes.get(lane)
@@ -753,7 +1401,7 @@ def _add_window_lanes(
                     hoverinfo="skip",
                     cliponaxis=False,
                 ),
-                row=6,
+                row=panel,
                 col=1,
             )
         for start, end in spans:
@@ -768,7 +1416,7 @@ def _add_window_lanes(
                     hovertemplate=f"{lane}: days {start}–{end}<extra></extra>",
                     showlegend=False,
                 ),
-                row=6,
+                row=panel,
                 col=1,
             )
 

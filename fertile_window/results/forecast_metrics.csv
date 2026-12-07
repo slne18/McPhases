@@ -1,0 +1,10 @@
+feature_set,horizon,ovulatory_cycles,missed_windows,median_abs_error_days,median_signed_error_days
+past cycles,day 3,42,0,2.0,0.0
+past cycles,day 8,42,0,2.0,0.0
+past cycles,day before ovulation,42,0,2.0,0.0
+wearable,day 3,42,0,2.0,0.0
+wearable,day 8,42,0,2.0,0.0
+wearable,day before ovulation,42,0,1.5,0.0
+multimodal,day 3,42,0,2.0,0.0
+multimodal,day 8,42,0,2.0,0.0
+multimodal,day before ovulation,42,0,0.5,0.0
