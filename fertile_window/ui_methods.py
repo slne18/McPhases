@@ -927,10 +927,10 @@ def _render_header(page: str) -> None:
         unsafe_allow_html=True,
     )
     with st.container(key="topnav"):
-        brand, same_day, forecast, abnormality, _space = st.columns([1.35, 1.2, 1.3, 1.5, 1.2])
+        brand, same_day, forecast, abnormality, _space = st.columns([1.05, 1.9, 1.75, 1.45, 0.35])
         brand.markdown('<p class="brand">Cycle read</p>', unsafe_allow_html=True)
         if same_day.button(
-            "Same-day check",
+            "Is today a fertile day?",
             type="primary" if page == "same_day" else "secondary",
             key="nav-same-day",
         ):
@@ -938,7 +938,7 @@ def _render_header(page: str) -> None:
                 st.session_state["page"] = "same_day"
                 st.rerun()
         if forecast.button(
-            "Window forecast",
+            "Fertile window forecast",
             type="primary" if page == "forecast" else "secondary",
             key="nav-forecast",
         ):
@@ -946,7 +946,7 @@ def _render_header(page: str) -> None:
                 st.session_state["page"] = "forecast"
                 st.rerun()
         if abnormality.button(
-            "Abnormality alert",
+            "Abnormality detection",
             type="primary" if page == "abnormality" else "secondary",
             key="nav-abnormality",
         ):
@@ -1029,8 +1029,7 @@ def _render_same_day(
     cycle_length: int,
 ) -> None:
     """Draw the same-day fertile call. The score on the cursor uses measurements through that day."""
-    st.title("Same-day check")
-    st.markdown("**Is today a fertile day?**")
+    st.title("Is today a fertile day?")
     st.markdown(f"**Model: {DISPLAY_MODEL_NAME}**")
     st.caption(
         "Best of the three models trained, by missed fertile days and F2. "
@@ -1091,7 +1090,7 @@ def _render_same_day(
 
 def _render_abnormality() -> None:
     """Show the three serum diagnosis models and how many of each diagnosis they caught."""
-    st.title("Abnormality alert")
+    st.title("Abnormality detection")
     comparison, per_class = _read_diagnosis_tables()
     if comparison is None or per_class is None:
         st.error("Missing the diagnosis scores. Run python main.py in abnormalities, then open this page again.")
@@ -1162,7 +1161,7 @@ def _render_forecast(
     current_day: int,
 ) -> None:
     """Draw the ridge forecast for the selected person and day."""
-    st.title("Window forecast")
+    st.title("Fertile window forecast")
     st.markdown("**When is the fertile window?**")
     st.markdown(f"**Model: {FORECAST_MODEL_NAME}**")
     st.caption(
