@@ -635,7 +635,7 @@ def build_cycle_figure(
 
 def _render(directory: Path) -> None:
     """Draw the same-day check or the window forecast from the saved tables."""
-    st.set_page_config(page_title="Fertile window", layout="wide", initial_sidebar_state="expanded")
+    st.set_page_config(page_title="Cycle read", layout="wide", initial_sidebar_state="expanded")
     if "page" not in st.session_state:
         st.session_state["page"] = "same_day"
     _render_header(st.session_state["page"])
@@ -807,7 +807,7 @@ def _render_header(page: str) -> None:
     )
     with st.container(key="topnav"):
         brand, same_day, forecast, _space = st.columns([1.6, 1.25, 1.35, 3])
-        brand.markdown('<p class="brand">Fertile window</p>', unsafe_allow_html=True)
+        brand.markdown('<p class="brand">Cycle read</p>', unsafe_allow_html=True)
         if same_day.button(
             "Same-day check",
             type="primary" if page == "same_day" else "secondary",
