@@ -20,7 +20,7 @@ python -m streamlit run dashboard.py
 
 ## Dashboard
 
-Solid lines are measurements through the selected day. Dashed lines are the usual value for that cycle day among other participants. The yellow band is the days the hormone model places at or above 0.5. The green band is the true window, days `O-5` through `O`, and it appears only after the scrubber passes ovulation.
+The page asks whether the selected day is a fertile day. The whole cycle stays on the chart, and a cursor marks that day. Each day's score uses only measurements collected through that day. A score of 0.5 or higher counts as fertile. Wearables only, the true window, and wearables plus hormones are drawn on separate rows.
 
 ## Data
 
