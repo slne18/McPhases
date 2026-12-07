@@ -17,6 +17,20 @@ ALERT_THRESHOLD = 0.5
 DISPLAY_MODEL = "lightgbm"
 DISPLAY_MODEL_NAME = "LightGBM, leave-one-participant-out"
 FORECAST_MODEL_NAME = "Ridge regression, leave-one-participant-out"
+DIAGNOSIS_MODELS = (
+    ("logistic", "Logistic regression"),
+    ("lightgbm", "LightGBM"),
+    ("calibrated_rf", "Random forest"),
+)
+DIAGNOSIS_SHORT = {
+    "PCOS": "PCOS",
+    "Hyperprolactinemia": "High prolactin",
+    "Thyroid Dysfunction": "Thyroid",
+    "Ovarian Insufficiency": "Ovarian insufficiency",
+    "Low AMH (DOR)": "Low AMH",
+    "Hypoestrogenism": "Low estrogen",
+    "Low Testosterone": "Low testosterone",
+}
 PLOTTED_COLUMNS = ["e3g", "lh", "pdg", "skin_temp_z", "rhr_z", "hrv_z"]
 WINDOW_COLORS = {
     "wearable": "#4c78a8",
@@ -43,6 +57,12 @@ LINE_NAMES = {
     "hrv_z": "HRV",
     "wearable": "Wearable only",
     "multimodal": "Wearable + hormones",
+}
+HORMONE_RANGE_ROWS = {"e3g": 1, "lh": 2, "pdg": 3}
+HORMONE_RANGE_FILL = {
+    "e3g": "rgba(31,119,180,0.28)",
+    "lh": "rgba(214,39,40,0.24)",
+    "pdg": "rgba(44,160,44,0.24)",
 }
 
 
@@ -363,6 +383,64 @@ def describe_forecast(
     )
 
 
+def age_bracket(age: float) -> str:
+    """Adolescence under 18, reproductive years through 39, perimenopause through 51, then postmenopause."""
+    if age < 18:
+        return "adolescence"
+    if age < 40:
+        return "reproductive"
+    if age < 52:
+        return "perimenopause"
+    return "postmenopause"
+
+
+def hormone_bounds(hormone: str, day: int, bracket: str, ovulation_day: int | None) -> tuple[float, float]:
+    """Low and high of the usual urinary range for this hormone, age, and cycle day."""
+    if bracket == "perimenopause":
+        return {"lh": (15.0, 40.0), "e3g": (0.0, 600.0), "pdg": (0.0, 3.0)}[hormone]
+    if bracket == "postmenopause":
+        return {"lh": (15.0, 65.0), "e3g": (0.0, 30.0), "pdg": (0.0, 2.0)}[hormone]
+    return _cycling_bounds(hormone, day, ovulation_day)
+
+
+def describe_age_range(age: float | None, ovulation_day: int | None) -> str | None:
+    """Short note under the range legend. The numbers themselves are in the legend."""
+    if age is None or math.isnan(age):
+        return None
+    spread = "People the same age can still differ by two to four times."
+    bracket = age_bracket(age)
+    if bracket == "adolescence":
+        return f"The shape is the adult pattern. Many cycles at this age do not ovulate, or have a short luteal phase and lower PdG. {spread}"
+    if bracket == "perimenopause":
+        return f"LH sits higher, E3G can spike and drop, and PdG is often under 3. {spread}"
+    if bracket == "postmenopause":
+        return f"LH stays high. E3G and PdG stay low. {spread}"
+    if ovulation_day is None:
+        return f"With no ovulation, the band stays on the follicular baseline. {spread}"
+    return spread
+
+
+def range_legend_html(age: float | None, ovulation_day: int | None) -> str | None:
+    """Color key for the shaded urinary ranges on the hormone panels."""
+    if age is None or math.isnan(age):
+        return None
+    years = int(round(age))
+    bracket = age_bracket(age)
+    names = {
+        "adolescence": "adolescence",
+        "reproductive": "reproductive years",
+        "perimenopause": "perimenopause",
+        "postmenopause": "postmenopause",
+    }
+    items = _range_legend_items(bracket, ovulation_day)
+    rows = "".join(
+        f'<span><i class="swatch" style="background:{color}"></i>{label}</span>'
+        for color, label in items
+    )
+    title = f"Usual range · {names[bracket]} · age {years}"
+    return f'<div class="range-legend"><span class="range-title">{title}</span>{rows}</div>'
+
+
 def build_forecast_figure(
     days: list[int],
     observed: dict[str, list[float | None]],
@@ -372,6 +450,8 @@ def build_forecast_figure(
     wearable_spans: list[tuple[int, int]],
     true_spans: list[tuple[int, int]],
     hormone_spans: list[tuple[int, int]],
+    age: float | None = None,
+    ovulation_day: int | None = None,
 ) -> go.Figure:
     """Plot measurements through today as solid lines and both forecasts after today as dashed lines."""
     figure = make_subplots(
@@ -388,6 +468,7 @@ def build_forecast_figure(
             "Forecast fertile windows",
         ),
     )
+    _add_age_ranges(figure, days, age, ovulation_day)
     panels = (
         ("e3g", 1, "Day %{x}<br>E3G %{y:.1f} ng/mL<extra></extra>"),
         ("lh", 2, "Day %{x}<br>LH %{y:.1f} mIU/mL<extra></extra>"),
@@ -535,6 +616,7 @@ def build_cycle_figure(
     multimodal_probability: list[float | None],
     current_day: int,
     ovulation_day: int | None,
+    age: float | None = None,
 ) -> go.Figure:
     """Plot the whole cycle, a cursor on the selected day, and three separate window rows."""
     _require_aligned(days, series, wearable_probability, multimodal_probability)
@@ -553,6 +635,7 @@ def build_cycle_figure(
             "Fertile windows",
         ),
     )
+    _add_age_ranges(figure, days, age, ovulation_day)
     panels = (
         ("e3g", 1, "Day %{x}<br>E3G %{y:.1f} ng/mL<extra></extra>"),
         ("lh", 2, "Day %{x}<br>LH %{y:.1f} mIU/mL<extra></extra>"),
@@ -639,6 +722,18 @@ def _render(directory: Path) -> None:
     if "page" not in st.session_state:
         st.session_state["page"] = "same_day"
     _render_header(st.session_state["page"])
+    if st.session_state["page"] == "abnormality":
+        st.markdown(
+            """
+            <style>
+            section[data-testid="stSidebar"],
+            [data-testid="stSidebarCollapsedControl"] { display: none !important; }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+        _render_abnormality()
+        return
     view_path = directory / "cycle_view.csv"
     prediction_path = directory / "predictions.csv"
     if not view_path.exists() or not prediction_path.exists():
@@ -655,7 +750,7 @@ def _render(directory: Path) -> None:
         return
     participants = _sorted_ids(view["participant_id"])
     with st.sidebar:
-        if st.button("All cycles scores", width="stretch"):
+        if st.session_state["page"] != "abnormality" and st.button("All cycles scores", width="stretch"):
             _open_accuracy(directory)
         st.header("Cycle")
         participant = st.selectbox("Participant", participants, format_func=lambda value: f"Participant {value}")
@@ -796,17 +891,43 @@ def _render_header(page: str) -> None:
             border-bottom: 1px solid #eef2ff;
         }
         .st-key-topnav [data-testid="stBaseButton-secondary"] { color: #9d9aab; }
+        .st-key-topnav button { white-space: nowrap; }
         [data-testid="stMainBlockContainer"] { padding-top: 5.5rem; }
         [data-testid="stDialog"] {
             background: #2a292d;
             color: #eef2ff;
+        }
+        .range-legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px 22px;
+            align-items: center;
+            margin: 2px 0 14px 0;
+            color: #eef2ff;
+            font-family: Outfit, "Avenir Next", sans-serif;
+            font-size: 0.95rem;
+        }
+        .range-legend .range-title {
+            width: 100%;
+            color: #9d9aab;
+            font-size: 0.78rem;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+        }
+        .range-legend .swatch {
+            display: inline-block;
+            width: 14px;
+            height: 14px;
+            margin-right: 8px;
+            border-radius: 3px;
+            vertical-align: -2px;
         }
         </style>
         """,
         unsafe_allow_html=True,
     )
     with st.container(key="topnav"):
-        brand, same_day, forecast, _space = st.columns([1.6, 1.25, 1.35, 3])
+        brand, same_day, forecast, abnormality, _space = st.columns([1.35, 1.2, 1.3, 1.5, 1.2])
         brand.markdown('<p class="brand">Cycle read</p>', unsafe_allow_html=True)
         if same_day.button(
             "Same-day check",
@@ -823,6 +944,14 @@ def _render_header(page: str) -> None:
         ):
             if page != "forecast":
                 st.session_state["page"] = "forecast"
+                st.rerun()
+        if abnormality.button(
+            "Abnormality alert",
+            type="primary" if page == "abnormality" else "secondary",
+            key="nav-abnormality",
+        ):
+            if page != "abnormality":
+                st.session_state["page"] = "abnormality"
                 st.rerun()
 
 
@@ -906,13 +1035,15 @@ def _render_same_day(
     st.caption(
         "Best of the three models trained, by missed fertile days and F2. "
         "The person on screen was left out of training. The model was fit on the other participants "
-        "and tested on this one. The cursor marks one day. Its score uses only the measurements collected through that day."
+        "and tested on this one. The cursor marks one day. Its score uses age and only the measurements collected through that day. "
+        "Dataset: McPhases based synthetic data."
     )
     series = {column: [_plot_value(value) for value in cycle[column].tolist()] for column in PLOTTED_COLUMNS}
     wearable_probability, _wearable_std = _aligned_probability(days, predictions, participant, cycle_id, "wearable")
     multimodal_probability, _hormone_std = _aligned_probability(days, predictions, participant, cycle_id, "multimodal")
     ovulation_values = cycle["ovulation_day"].dropna()
     ovulation_day = int(ovulation_values.iloc[0]) if not ovulation_values.empty else None
+    age = _cycle_age(cycle)
     wearable_spans = fertile_call_spans(days, wearable_probability)
     hormone_spans = fertile_call_spans(days, multimodal_probability)
     truth_spans = true_window_spans(ovulation_day)
@@ -935,6 +1066,9 @@ def _render_same_day(
     columns[0].metric("Wearables only", _call_label(wearable_probability[today_index]))
     columns[1].metric("Wearables + hormones", _call_label(multimodal_probability[today_index]))
     columns[2].metric("True window", _truth_label(current_day, truth_spans, ovulation_day is not None))
+    legend = range_legend_html(age, ovulation_day)
+    if legend:
+        st.markdown(legend, unsafe_allow_html=True)
     figure = build_cycle_figure(
         days,
         series,
@@ -942,13 +1076,81 @@ def _render_same_day(
         multimodal_probability,
         current_day,
         ovulation_day,
+        age,
     )
     st.plotly_chart(figure, width="stretch")
+    age_note = describe_age_range(age, ovulation_day)
+    if age_note:
+        st.caption(age_note)
     st.caption(
         "The score runs from 0 to 1. At 0.5 or above, that model calls the day fertile. "
         "The score on each day uses only measurements collected through that day. "
         "The three window rows stay on their own lines, so overlapping days do not mix colors."
     )
+
+
+def _render_abnormality() -> None:
+    """Show the three serum diagnosis models and how many of each diagnosis they caught."""
+    st.title("Abnormality alert")
+    comparison, per_class = _read_diagnosis_tables()
+    if comparison is None or per_class is None:
+        st.error("Missing the diagnosis scores. Run python main.py in abnormalities, then open this page again.")
+        return
+    best_model = str(comparison.loc[comparison["f2"].idxmax(), "model"])
+    best_name = dict(DIAGNOSIS_MODELS).get(best_model, best_model)
+    st.caption(
+        "Three models were trained on clinical serum panels: LH, FSH, estradiol, testosterone, AMH, TSH, prolactin, and age. "
+        f"Each woman was scored by a model trained on the others. {best_name} has the highest F2. "
+        "Dataset: data.mendeley.com — CC-BY 4.0."
+    )
+    columns = st.columns(3)
+    for column, (model, name) in zip(columns, DIAGNOSIS_MODELS):
+        row = comparison.loc[comparison["model"] == model]
+        score = float(row["f2"].iloc[0]) if not row.empty else float("nan")
+        column.metric(name, f"{score:.2f}", help="Macro F2. A missed diagnosis counts more than an extra one.")
+    st.caption("F2 across every held-out woman. Higher means fewer missed diagnoses.")
+    st.plotly_chart(_diagnosis_recall_figure(per_class), width="stretch")
+    st.caption("Recall is the share of women with that diagnosis who were caught.")
+
+
+def _diagnosis_recall_figure(per_class: pd.DataFrame) -> go.Figure:
+    """Grouped recall of the three diagnosis models. The single-row class is left off the axis."""
+    shown = per_class.loc[per_class["diagnosis"] != "Other"]
+    figure = go.Figure()
+    for model, name in DIAGNOSIS_MODELS:
+        rows = shown.loc[shown["model"] == model]
+        figure.add_trace(
+            go.Bar(
+                name=name,
+                orientation="h",
+                y=[DIAGNOSIS_SHORT.get(label, label) for label in rows["diagnosis"]],
+                x=rows["recall"],
+                hovertemplate="%{y}<br>" + name + " recall %{x:.0%}<extra></extra>",
+            )
+        )
+    figure.update_layout(
+        barmode="group",
+        height=460,
+        xaxis=dict(title="Recall", range=[0, 1.05], tickformat=".0%"),
+        yaxis=dict(autorange="reversed"),
+        legend=dict(orientation="h", yanchor="top", y=-0.18, x=0),
+        margin=dict(l=150, r=24, t=36, b=70),
+        title="Share of each diagnosis that was caught",
+    )
+    _apply_chart_theme(figure)
+    return figure
+
+
+def _read_diagnosis_tables() -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    """Load the saved serum-model scores. Missing files mean the page cannot draw them."""
+    directory = Path(__file__).resolve().parent.parent / "abnormalities" / "results"
+    comparison_path = directory / "lopo_model_comparison.csv"
+    per_class_path = directory / "per_class_metrics.csv"
+    if not comparison_path.exists() or not per_class_path.exists():
+        return None, None
+    comparison = _read_csv(str(comparison_path), comparison_path.stat().st_mtime)
+    per_class = _read_csv(str(per_class_path), per_class_path.stat().st_mtime)
+    return comparison, per_class
 
 
 def _render_forecast(
@@ -966,9 +1168,10 @@ def _render_forecast(
     st.caption(
         "More accurate for wearables than the survival forecast, and the source of the dashed curves. "
         "The person on screen was left out of training. The model was fit on the other participants and tested on this one. "
-        "The starting date blends this person's finished cycles with those participants. With no finished cycle, it uses their average alone. "
+        "The starting date blends this person's finished cycles with those participants, then shifts by age. With no finished cycle, it uses their average and age. "
         "Solid lines are measurements through today. Dashed lines are the expected levels on the days still ahead. "
-        "A finished cycle of this person supplies that shape. The first cycle uses the other participants."
+        "A finished cycle of this person supplies that shape. The first cycle uses the other participants. "
+        "Dataset: McPhases based synthetic data."
     )
     forecast_path = directory / "forecast_predictions.csv"
     trajectory_path = directory / "forecast_trajectories.csv"
@@ -986,6 +1189,7 @@ def _render_forecast(
         return
     ovulation_values = cycle["ovulation_day"].dropna()
     ovulation_day = int(ovulation_values.iloc[0]) if not ovulation_values.empty else None
+    age = _cycle_age(cycle)
     wearable_span = forecast_window(forecast, participant, cycle_id, "wearable", current_day)
     hormone_span = forecast_window(forecast, participant, cycle_id, "multimodal", current_day)
     truth_spans = true_window_spans(ovulation_day)
@@ -1004,6 +1208,9 @@ def _render_forecast(
     columns[1].caption(forecast_certainty(forecast, participant, "multimodal", current_day))
     columns[2].metric("True window", _span_text(truth_spans[0] if truth_spans else None))
     columns[2].caption("Labeled from the LH surge and the PdG rise." if truth_spans else "No ovulation, so no true window.")
+    legend = range_legend_html(age, ovulation_day)
+    if legend:
+        st.markdown(legend, unsafe_allow_html=True)
     figure = build_forecast_figure(
         axis,
         observed,
@@ -1013,8 +1220,13 @@ def _render_forecast(
         [wearable_span] if wearable_span else [],
         truth_spans,
         [hormone_span] if hormone_span else [],
+        age,
+        ovulation_day,
     )
     st.plotly_chart(figure, width="stretch")
+    age_note = describe_age_range(age, ovulation_day)
+    if age_note:
+        st.caption(age_note)
     st.caption(
         "Blue dashes follow the wearables-only forecast. Yellow dashes follow wearables plus hormones. "
         "Each window is the six days ending on the ovulation day predicted from measurements through today. "
@@ -1049,7 +1261,7 @@ def _show_forecast_accuracy(directory: Path) -> None:
     st.caption(
         f"{FORECAST_MODEL_NAME} scores, counted over every held-out cycle. "
         "Each person was scored by a model trained on the others. "
-        "The starting date blends a person's finished cycles with the other participants."
+        "The starting date blends a person's finished cycles with the other participants, then shifts by age."
     )
     header = st.columns([2.4, 1, 1])
     header[1].markdown("**Wearables only**")
@@ -1079,7 +1291,7 @@ def _show_accuracy(directory: Path) -> None:
         return
     st.caption(
         f"{DISPLAY_MODEL_NAME} scores, the same model as the chart, counted over every held-out cycle. "
-        "Each person was scored by a model trained on the others. A day is called fertile at 0.5."
+        "Each person was scored by a model trained on the others. Age is included. A day is called fertile at 0.5."
     )
     header = st.columns([2.4, 1, 1])
     header[1].markdown("**Wearables only**")
@@ -1249,6 +1461,100 @@ def _sorted_ids(values: pd.Series) -> list[str]:
         return (0, int(value)) if value.isdigit() else (1, value)
 
     return sorted(unique, key=sort_key)
+
+
+def _cycle_age(cycle: pd.DataFrame) -> float | None:
+    """Age for this cycle, or None when the saved view has no age column."""
+    if "age" not in cycle.columns:
+        return None
+    values = cycle["age"].dropna()
+    if values.empty:
+        return None
+    return float(values.iloc[0])
+
+
+def _range_legend_items(bracket: str, ovulation_day: int | None) -> list[tuple[str, str]]:
+    """Swatch color and label for each hormone range in this age bracket."""
+    if bracket == "perimenopause":
+        return [
+            (LINE_COLORS["e3g"], "E3G up to 600 ng/mL"),
+            (LINE_COLORS["lh"], "LH 15–40 mIU/mL"),
+            (LINE_COLORS["pdg"], "PdG under 3 µg/mL"),
+        ]
+    if bracket == "postmenopause":
+        return [
+            (LINE_COLORS["e3g"], "E3G under 30 ng/mL"),
+            (LINE_COLORS["lh"], "LH 15–65 mIU/mL"),
+            (LINE_COLORS["pdg"], "PdG under 2 µg/mL"),
+        ]
+    if ovulation_day is None:
+        return [
+            (LINE_COLORS["e3g"], "E3G 20–100 ng/mL"),
+            (LINE_COLORS["lh"], "LH 2–12 mIU/mL"),
+            (LINE_COLORS["pdg"], "PdG under 3 µg/mL"),
+        ]
+    return [
+        (LINE_COLORS["e3g"], "E3G 20–100 ng/mL, peak 150–400"),
+        (LINE_COLORS["lh"], "LH 2–12 mIU/mL, surge 15–80"),
+        (LINE_COLORS["pdg"], "PdG under 3 µg/mL, then 5–30"),
+    ]
+
+
+def _cycling_bounds(hormone: str, day: int, ovulation_day: int | None) -> tuple[float, float]:
+    """Urinary range for a cycling bracket. Adolescence uses the same adult numbers."""
+    if hormone == "lh":
+        if ovulation_day is not None and day == ovulation_day - 1:
+            return 15.0, 80.0
+        return 2.0, 12.0
+    if hormone == "e3g":
+        if ovulation_day is not None and ovulation_day - 3 <= day <= ovulation_day - 1:
+            return 150.0, 400.0
+        return 20.0, 100.0
+    if ovulation_day is not None and day > ovulation_day:
+        return 5.0, 30.0
+    return 0.0, 3.0
+
+
+def _add_age_ranges(
+    figure: go.Figure,
+    days: list[int],
+    age: float | None,
+    ovulation_day: int | None,
+) -> None:
+    """Shade the usual urinary range on the E3G, LH, and PdG panels."""
+    if age is None or math.isnan(age) or not days:
+        return
+    bracket = age_bracket(age)
+    for hormone, row in HORMONE_RANGE_ROWS.items():
+        bounds = [hormone_bounds(hormone, day, bracket, ovulation_day) for day in days]
+        upper = [high for _low, high in bounds]
+        lower = [low for low, _high in bounds]
+        figure.add_trace(
+            go.Scatter(
+                x=days,
+                y=upper,
+                mode="lines",
+                line=dict(width=0, shape="hv"),
+                hoverinfo="skip",
+                showlegend=False,
+            ),
+            row=row,
+            col=1,
+        )
+        figure.add_trace(
+            go.Scatter(
+                x=days,
+                y=lower,
+                mode="lines",
+                line=dict(width=0, shape="hv"),
+                fill="tonexty",
+                fillcolor=HORMONE_RANGE_FILL[hormone],
+                hoverinfo="skip",
+                showlegend=False,
+            ),
+            row=row,
+            col=1,
+        )
 
 
 def _plot_value(value: object) -> float | None:

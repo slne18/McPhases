@@ -17,6 +17,12 @@ loads them. Those column names are the ones `methods.py` already accepts.
 `flow_volume` is not read by the starter script. It is included because the
 hormone table carries menstrual flow and Step 0 ignores the extra column.
 
+`demographic.csv` is one row per participant, the static pre-study table.
+Gender, ethnicity, and cycle regularity use the published labels and shares.
+Year of birth is drawn from the published 2022 age, 20.9 ± 2.8, and kept at
+18 or older. Education, employment, and age at menarche are ordinary survey
+values; the release names those fields and does not publish their categories.
+
 Two real-world urine-test artifacts are written into the hormone file:
 about 10% of mornings are skipped (lh, estrogen, and pdg are all missing),
 and each ovulatory LH-peak day is repeated once as a retest. Those extra
@@ -38,11 +44,26 @@ ANOVULATORY = {(4, 2), (12, 3)}
 RHR_MISSING_RATE = 0.05
 HORMONE_SKIP_RATE = 0.10
 DATA_DIR = Path(__file__).resolve().parent / "data"
+STUDY_YEAR = 2022
+# Published Interval 1 counts. The weights are the released cohort, not a new sample.
+GENDERS = (("Woman", 37), ("Gender-fluid", 1), ("Non-binary", 2), ("Questioning", 1), ("Unanswered", 1))
+ETHNICITIES = (
+    ("African", 1),
+    ("Caucasian", 9),
+    ("Indo-Carribean", 1),
+    ("Latina", 1),
+    ("Middle Eastern", 5),
+    ("East Asian", 14),
+    ("Southeast Asian", 11),
+)
+MENSTRUATION = (("Regular", 29), ("Irregular", 13))
+EDUCATION = (("High school", 4), ("College", 8), ("Bachelor's", 22), ("Graduate", 8))
+EMPLOYMENT = (("Student", 28), ("Employed", 10), ("Unemployed", 4))
 
 
 def main() -> None:
-    """Build the five mock tables and write them under data/."""
-    tables = build_tables(np.random.default_rng(SEED))
+    """Build the mock tables and write them under data/."""
+    tables = build_tables(np.random.default_rng(SEED), demographic_seed=SEED)
     _check_tables(tables)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     for name, frame in tables.items():
@@ -68,6 +89,7 @@ def write_unseen_test_data(directory: Path | None = None) -> Path:
         n_participants=6,
         cycles_per_participant=3,
         anovulatory={(2, 2)},
+        demographic_seed=99,
     )
     directory.mkdir(parents=True, exist_ok=True)
     for name, frame in tables.items():
@@ -80,6 +102,7 @@ def build_tables(
     n_participants: int = N_PARTICIPANTS,
     cycles_per_participant: int = CYCLES_PER_PARTICIPANT,
     anovulatory: set[tuple[int, int]] | None = None,
+    demographic_seed: int = SEED,
 ) -> dict[str, pd.DataFrame]:
     """Simulate participants with several cycles each. Defaults match the training mock."""
     if anovulatory is None:
@@ -163,13 +186,56 @@ def build_tables(
                     )
                 day_in_study += 1
 
+    demographic = _demographic_table(np.random.default_rng(demographic_seed), n_participants)
+    _check_demographics(demographic, n_participants)
     return {
         "hormones_and_selfreport": pd.DataFrame(hormones),
         "resting_heart_rate": pd.DataFrame(heart_rate),
         "computed_temperature": pd.DataFrame(temperature),
         "heart_rate_variability_details": pd.DataFrame(hrv_rows),
         "sleep": pd.DataFrame(sleep_rows),
+        "demographic": demographic,
     }
+
+
+def _demographic_table(rng: np.random.Generator, n_participants: int) -> pd.DataFrame:
+    """One static row per participant, in the shape of the mcPHASES demographic table."""
+    rows = [_demographic_row(rng, participant_id) for participant_id in range(1, n_participants + 1)]
+    return pd.DataFrame(rows)
+
+
+def _demographic_row(rng: np.random.Generator, participant_id: int) -> dict[str, object]:
+    """Draw one person's pre-study answers. Age follows the published 2022 cohort."""
+    age = int(np.clip(np.rint(rng.normal(20.9, 2.8)), 18, 30))
+    menarche = int(np.clip(np.rint(rng.normal(12.5, 1.2)), 9, min(16, age - 2)))
+    return {
+        "id": participant_id,
+        "year_of_birth": STUDY_YEAR - age,
+        "gender": _weighted_choice(rng, GENDERS),
+        "ethnicity": _weighted_choice(rng, ETHNICITIES),
+        "education": _weighted_choice(rng, EDUCATION),
+        "employment": _weighted_choice(rng, EMPLOYMENT),
+        "age_at_menarche": menarche,
+        "menstruation_frequency": _weighted_choice(rng, MENSTRUATION),
+    }
+
+
+def _weighted_choice(rng: np.random.Generator, options: tuple[tuple[str, int], ...]) -> str:
+    """Pick a published category with its released count as the weight."""
+    labels = [label for label, _count in options]
+    weights = np.array([count for _label, count in options], dtype=float)
+    return str(rng.choice(labels, p=weights / weights.sum()))
+
+
+def _check_demographics(frame: pd.DataFrame, n_participants: int) -> None:
+    """Fail if the demographic table is not one baseline row for each participant."""
+    if len(frame) != n_participants or frame["id"].nunique() != n_participants:
+        raise RuntimeError("The demographic table needs one row per participant.")
+    ages = STUDY_YEAR - frame["year_of_birth"]
+    if (ages < 18).any() or (frame["age_at_menarche"] >= ages).any():
+        raise RuntimeError("A participant is under 18, or menarche is not before the study age.")
+    if not set(frame["gender"]).issubset({label for label, _count in GENDERS}):
+        raise RuntimeError("A gender label is outside the published list.")
 
 
 def _sample_person(rng: np.random.Generator) -> dict[str, float]:

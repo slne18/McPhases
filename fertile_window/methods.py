@@ -52,6 +52,7 @@ CYCLE_VIEW_COLUMNS = [
     "hrv_z",
     "ovulation_day",
     "fertile_window",
+    "age",
 ]
 CORE_COLUMNS = ["skin_temp", "rhr", "hrv", "e3g", "lh", "pdg"]
 HORMONE_COLUMNS = ["e3g", "lh", "pdg"]
@@ -94,6 +95,9 @@ def load_mcphases_dataset(data_dir: str | Path) -> pd.DataFrame:
     daily = daily.merge(_daily_rhr(resting_hr), on=["participant_id", "day_in_study"], how="left")
     daily = daily.merge(_daily_hrv(hrv), on=["participant_id", "day_in_study"], how="left")
     daily = daily.merge(_daily_sleep(sleep), on=["participant_id", "day_in_study"], how="left")
+    daily = daily.merge(_participant_ages(hormones, root), on="participant_id", how="left")
+    if daily["age"].isna().any():
+        raise RuntimeError("A participant in the daily table has no age in demographic.csv.")
 
     cycled = _assign_cycles(daily)
     n_assigned = int(cycled.groupby(["participant_id", "cycle_id"]).ngroups)
@@ -126,6 +130,9 @@ def get_lopo_splits(frame: pd.DataFrame) -> Iterator[tuple[pd.DataFrame, pd.Data
         scaler = _fit_hormone_scaler(train)
         train = _apply_hormone_scaler(train, scaler)
         test = _apply_hormone_scaler(test, scaler)
+        age_scaler = _fit_age_scaler(train)
+        train = _apply_age_scaler(train, age_scaler)
+        test = _apply_age_scaler(test, age_scaler)
         train = _add_missingness_indicators(train)
         test = _add_missingness_indicators(test)
         train.attrs["held_out"] = held_out
@@ -300,6 +307,34 @@ def _participant_ids(frame: pd.DataFrame) -> list[object]:
     return sorted(identifiers, key=sort_key)
 
 
+def _participant_ages(hormones: pd.DataFrame, data_dir: Path) -> pd.DataFrame:
+    """Age in the participant's first study year, from demographic.csv."""
+    demographic = _read_table(data_dir, "demographic")
+    ages = demographic[["participant_id", "year_of_birth"]].drop_duplicates("participant_id").copy()
+    ages["year_of_birth"] = pd.to_numeric(ages["year_of_birth"], errors="coerce")
+    if "study_interval" in hormones.columns:
+        study_year = hormones.groupby("participant_id")["study_interval"].min().rename("study_year")
+        ages = ages.merge(study_year, on="participant_id", how="left")
+    else:
+        ages["study_year"] = 2022
+    ages["age"] = ages["study_year"].fillna(2022) - ages["year_of_birth"]
+    return ages[["participant_id", "age"]]
+
+
+def _fit_age_scaler(train: pd.DataFrame) -> dict[str, float]:
+    """Mean and spread of age, using one value per training participant."""
+    ages = train.reset_index().drop_duplicates("participant_id")["age"].astype(float)
+    spread = float(ages.std(ddof=0))
+    return {"mean": float(ages.mean()), "std": spread if spread > 1e-6 else 1.0}
+
+
+def _apply_age_scaler(frame: pd.DataFrame, scaler: dict[str, float]) -> pd.DataFrame:
+    """Scale age with the training participants. The same age is used on every day."""
+    scaled = frame.copy()
+    scaled["age_scaled"] = (scaled["age"].astype(float) - scaler["mean"]) / scaler["std"]
+    return scaled
+
+
 def _fit_hormone_scaler(train: pd.DataFrame) -> dict[str, dict[str, float]]:
     """Mean and standard deviation of each hormone, using training rows only."""
     scaler: dict[str, dict[str, float]] = {}
@@ -333,8 +368,8 @@ def _add_missingness_indicators(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def _model_features(feature_set: str) -> list[str]:
-    """Wearable z-scores, plus scaled hormones when the feature set is multimodal."""
-    wearable = [f"{column}_z" for column in WEARABLE_COLUMNS]
+    """Wearable z-scores and age, plus scaled hormones when the feature set is multimodal."""
+    wearable = [f"{column}_z" for column in WEARABLE_COLUMNS] + ["age_scaled"]
     if feature_set == "wearable":
         return wearable
     if feature_set == "multimodal":
@@ -347,6 +382,8 @@ def _logistic_columns(feature_set: str) -> tuple[list[str], list[str]]:
     features = _model_features(feature_set)
     indicators = []
     for feature in features:
+        if feature == "age_scaled":
+            continue
         source = feature.removesuffix("_scaled")
         indicators.append(f"is_missing_{source}")
     return features, indicators
@@ -361,8 +398,9 @@ def _forward_filled(frame: pd.DataFrame, features: list[str]) -> pd.DataFrame:
 
 
 def _day_is_observed(frame: pd.DataFrame, feature_set: str) -> pd.Series:
-    """True when at least one feature in the set was measured today, before any fill."""
-    return frame[_model_features(feature_set)].notna().any(axis=1)
+    """True when at least one wearable or hormone in the set was measured today, before any fill."""
+    columns = [column for column in _model_features(feature_set) if column != "age_scaled"]
+    return frame[columns].notna().any(axis=1)
 
 
 def _prediction_frame(

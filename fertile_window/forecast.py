@@ -1,9 +1,9 @@
 """Forecast the fertile window from past cycles and the days observed so far.
 
 The forecast starts from a blend of this person's earlier ovulation days and
-the average of the other participants. With no finished cycle, it uses that
-average alone. The fertile window is the six days ending on the predicted
-ovulation day. Measurements through today can move that date. Each signal
+the average of the other participants, then shifts that date by age. With no
+finished cycle, it uses the average and age. The fertile window is the six
+days ending on the predicted ovulation day. Measurements through today can move that date. Each signal
 learns, from the training participants, how many days it usually leads or lags
 ovulation, and how much to trust it.
 
@@ -170,17 +170,22 @@ def _held_out_ids(frame: pd.DataFrame) -> list[object]:
 
 
 def _fold_weights(models: dict[str, dict[str, object]], held_out: object) -> pd.DataFrame:
-    """Signal weights from the fold that left this person out."""
+    """Signal weights from the fold that left this person out. The last weight is age."""
     hormone = models["multimodal"]
     signals = list(hormone["signals"])
-    return pd.DataFrame(
+    signal_weights = [float(value) for value in list(hormone["weights"])[: len(signals)]]
+    weights = pd.DataFrame(
         {
             "held_out": held_out,
             "signal": signals,
-            "weight": [float(value) for value in hormone["weights"]],
+            "weight": signal_weights,
             "lead": [float(hormone["shifts"][signal]) for signal in signals],
         }
     )
+    age_row = pd.DataFrame(
+        {"held_out": [held_out], "signal": ["age"], "weight": [float(list(hormone["weights"])[-1])], "lead": [np.nan]}
+    )
+    return pd.concat([weights, age_row], ignore_index=True)
 
 
 def build_forecast_rows(frame: pd.DataFrame) -> pd.DataFrame:
@@ -208,6 +213,7 @@ def build_forecast_rows(frame: pd.DataFrame) -> pd.DataFrame:
                     "cycle_length": length,
                     "ovulation_day": ovulation_day if ovulation_day is not None else np.nan,
                     "has_window": int(ovulation_day is not None),
+                    "age": float(cycle["age"].iloc[0]),
                     **summary,
                     **{name: events[name][position] for name in EVENT_COLUMNS},
                 }
@@ -225,6 +231,7 @@ def fit_forecast_models(
     fill = _population_fill(rows)
     fill["shrink_tau"] = float(shrink_tau)
     fill["past_ovulation_mean"] = float(population)
+    fill["age_mean"] = float(rows.drop_duplicates("participant_id")["age"].mean())
     shifts = _signal_shifts(rows)
     models: dict[str, dict[str, object]] = {}
     for name, signals in SIGNAL_SETS.items():
@@ -421,17 +428,28 @@ def _fit_weights(
     fill: dict[str, float],
     shifts: dict[str, float],
 ) -> np.ndarray:
-    """Fit how much each signal moves the past-cycle date. No signals leaves that date unchanged."""
-    if not signals:
-        return np.zeros(0)
+    """Fit how much each signal, and age, moves the blended date."""
     ovulatory = rows[rows["has_window"] == 1]
     prior = _prior(ovulatory, fill)
-    deltas = _deltas(ovulatory, signals, fill, shifts)
+    design = _design(ovulatory, signals, fill, shifts)
     residual = ovulatory["ovulation_day"].to_numpy(dtype=float) - prior
-    penalty = RIDGE * np.eye(len(signals))
-    left = deltas.T @ deltas + penalty
-    right = deltas.T @ residual
+    penalty = RIDGE * np.eye(design.shape[1])
+    left = design.T @ design + penalty
+    right = design.T @ residual
     return np.linalg.solve(left, right)
+
+
+def _design(
+    rows: pd.DataFrame,
+    signals: list[str],
+    fill: dict[str, float],
+    shifts: dict[str, float],
+) -> np.ndarray:
+    """Signal gaps, then years of age above the training mean. Unseen signals are zero."""
+    age = (rows["age"].to_numpy(dtype=float) - float(fill["age_mean"])).reshape(-1, 1)
+    if not signals:
+        return age
+    return np.column_stack([_deltas(rows, signals, fill, shifts), age])
 
 
 def _predict_ovulation(
@@ -441,11 +459,8 @@ def _predict_ovulation(
     shifts: dict[str, float],
     weights: np.ndarray,
 ) -> np.ndarray:
-    """Blended ovulation day, plus the trained shift from each signal seen so far."""
-    prior = _prior(rows, fill)
-    if not signals:
-        return prior
-    return prior + _deltas(rows, signals, fill, shifts) @ weights
+    """Blended ovulation day, plus age and the trained shift from each signal seen so far."""
+    return _prior(rows, fill) + _design(rows, signals, fill, shifts) @ weights
 
 
 def _prior(rows: pd.DataFrame, fill: dict[str, float]) -> np.ndarray:
@@ -739,6 +754,9 @@ def _print_metrics(metrics: pd.DataFrame, weights: pd.DataFrame) -> None:
         print(f"{horizon:<24} {cells[0]:>14} {cells[1]:>16} {cells[2]:>22}")
     print("Median signal weight across folds (0 means the past-cycle date is left unchanged):")
     for signal, group in weights.groupby("signal", sort=False):
+        if signal == "age":
+            print(f"  {'age':<16} weight {group['weight'].median():5.2f}  days per year from the training mean")
+            continue
         print(f"  {signal:<16} weight {group['weight'].median():5.2f}  lead {group['lead'].median():+.0f} days")
     print("Wrote results/forecast_predictions.csv, results/forecast_metrics.csv, and results/forecast_trajectories.csv")
 
