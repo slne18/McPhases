@@ -1032,9 +1032,11 @@ def _render_same_day(
     st.title("Is today a fertile day?")
     st.markdown(f"**Model: {DISPLAY_MODEL_NAME}**")
     st.caption(
-        "Best of the three models trained, by missed fertile days and F2. "
-        "The person on screen was left out of training. The model was fit on the other participants "
-        "and tested on this one. The cursor marks one day. Its score uses age and only the measurements collected through that day. "
+        "Asks whether today is a fertile day, using only measurements through that day. "
+        "Compares nightly wearables (skin temperature, resting heart rate, HRV, sleep) with the same signals plus urinary E3G, LH, and PdG. "
+        "Uses causal within-subject baselines, cycle-level missing-data filters, and leave-one-participant-out validation. "
+        "Logistic regression, LightGBM, and a causal filter are scored on F2, missed fertile days, Brier score, and alert timing. "
+        "LightGBM is the model shown. "
         "Dataset: McPhases based synthetic data."
     )
     series = {column: [_plot_value(value) for value in cycle[column].tolist()] for column in PLOTTED_COLUMNS}
@@ -1098,8 +1100,12 @@ def _render_abnormality() -> None:
     best_model = str(comparison.loc[comparison["f2"].idxmax(), "model"])
     best_name = dict(DIAGNOSIS_MODELS).get(best_model, best_model)
     st.caption(
-        "Three models were trained on clinical serum panels: LH, FSH, estradiol, testosterone, AMH, TSH, prolactin, and age. "
-        f"Each woman was scored by a model trained on the others. {best_name} has the highest F2. "
+        "Asks which endocrine diagnosis a serum panel points to. "
+        "The panel is LH, FSH, estradiol, testosterone, AMH, TSH, and prolactin, plus age. "
+        "Logistic regression, LightGBM, and a random forest are trained leave-one-participant-out. "
+        "A diagnosis held by only one participant is removed before training. "
+        "The models are scored on macro F2, recall, and Brier score. "
+        f"{best_name} has the highest F2. "
         "Dataset: data.mendeley.com — CC-BY 4.0."
     )
     columns = st.columns(3)
@@ -1165,11 +1171,11 @@ def _render_forecast(
     st.markdown("**When is the fertile window?**")
     st.markdown(f"**Model: {FORECAST_MODEL_NAME}**")
     st.caption(
-        "More accurate for wearables than the survival forecast, and the source of the dashed curves. "
-        "The person on screen was left out of training. The model was fit on the other participants and tested on this one. "
-        "The starting date blends this person's finished cycles with those participants, then shifts by age. With no finished cycle, it uses their average and age. "
-        "Solid lines are measurements through today. Dashed lines are the expected levels on the days still ahead. "
-        "A finished cycle of this person supplies that shape. The first cycle uses the other participants. "
+        "Asks when the fertile window will fall, for wearables alone and for wearables plus hormones. "
+        "Ridge regression is trained on the other participants and predicts the ovulation day. "
+        "The starting date blends this person's finished cycles with their average. With no finished cycle, it uses that average alone. "
+        "Measurements through today can still move the date. The window is the six days ending that day, and a finished cycle supplies the shape of the expected curves. "
+        "A survival model was compared. Ridge was more accurate overall and is the model shown. "
         "Dataset: McPhases based synthetic data."
     )
     forecast_path = directory / "forecast_predictions.csv"
