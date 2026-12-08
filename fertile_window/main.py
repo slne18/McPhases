@@ -5,7 +5,7 @@ from pathlib import Path
 from methods import (
     compare_model_predictions,
     evaluate_asymmetric_metrics,
-    get_lopo_splits,
+    get_past_cycle_splits,
     load_mcphases_dataset,
     normalize_per_participant,
     launch_cycle_dashboard,
@@ -45,17 +45,22 @@ def main() -> None:
     print(f"Mean skin_temp_z before the fertile window: {before['skin_temp_z'].mean():.2f}")
     print(f"Mean skin_temp_z on the three days after ovulation: {after['skin_temp_z'].mean():.2f}")
 
-    folds = list(get_lopo_splits(normalized))
+    folds = list(get_past_cycle_splits(normalized))
+    with_past = 0
+    for train, test in folds:
+        person = test.attrs["held_out"]
+        if person in set(train.index.get_level_values("participant_id")):
+            with_past += 1
     train, test = folds[0]
     held_out = test.attrs["held_out"]
     scaler_mean = train.attrs["hormone_scaler"]["e3g"]["mean"]
-    print("Step 2 — leave-one-participant-out")
-    print(f"Folds: {len(folds)}")
-    print(f"First held-out participant: {held_out}")
+    print("Step 2 — one cycle held out; earlier cycles of that woman stay in training")
+    print(f"Folds: {len(folds)}. Folds with her own earlier cycle in training: {with_past}.")
+    print(f"First held-out participant: {held_out}, cycle {test.attrs['held_out_cycle']}")
     print(f"Training rows: {len(train)}")
     print(f"Test rows: {len(test)}")
     print(f"E3G training mean used to scale that fold: {scaler_mean:.2f}")
-    print(f"E3G mean of the held-out participant, not used in the scaler: {test['e3g'].mean():.2f}")
+    print(f"E3G mean of the held-out cycle, not used in the scaler: {test['e3g'].mean():.2f}")
     predictions = compare_model_predictions(normalized)
     print("Step 3 — mean predicted probability on fertile days and on other days")
     print(f"{'model':<16} {'features':<12} {'fertile':>8} {'other':>8}")

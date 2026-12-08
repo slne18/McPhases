@@ -120,13 +120,30 @@ def normalize_per_participant(frame: pd.DataFrame) -> pd.DataFrame:
     return ordered.set_index(INDEX_NAMES).sort_index()
 
 
-def get_lopo_splits(frame: pd.DataFrame) -> Iterator[tuple[pd.DataFrame, pd.DataFrame]]:
-    """Yield one held-out participant at a time, with hormones scaled from the training people only."""
-    held_out_ids = _participant_ids(frame)
-    for held_out in held_out_ids:
-        is_test = frame.index.get_level_values("participant_id") == held_out
-        train = frame.loc[~is_test].copy()
-        test = frame.loc[is_test].copy()
+def add_hormone_history(frame: pd.DataFrame) -> pd.DataFrame:
+    """Mean of each hormone on this person's earlier days. Today is not included."""
+    ordered = frame.reset_index().sort_values(["participant_id", "day_in_study", "cycle_day"])
+    for column in HORMONE_COLUMNS:
+        ordered[f"{column}_history"] = ordered.groupby("participant_id", sort=False)[column].transform(_past_mean)
+    return ordered.set_index(INDEX_NAMES).sort_index()
+
+
+def get_past_cycle_splits(frame: pd.DataFrame) -> Iterator[tuple[pd.DataFrame, pd.DataFrame]]:
+    """Score one cycle at a time. Training keeps the other women and this woman's earlier cycles."""
+    if not any(column.endswith("_history") for column in frame.columns):
+        frame = add_hormone_history(frame)
+    flat = frame.reset_index()
+    cycle_start = flat.groupby(["participant_id", "cycle_id"], sort=False)["day_in_study"].min()
+    for (participant_id, cycle_id), start in cycle_start.items():
+        same_person = flat["participant_id"] == participant_id
+        this_cycle = same_person & (flat["cycle_id"] == cycle_id)
+        earlier_cycle = same_person & (flat["day_in_study"] < start)
+        if bool(this_cycle.any() and earlier_cycle.any() and (flat.loc[this_cycle, "day_in_study"] < start).any()):
+            raise RuntimeError(f"Cycle {participant_id}/{cycle_id} overlaps an earlier cycle.")
+        train = flat.loc[~same_person | earlier_cycle].set_index(INDEX_NAMES).sort_index()
+        test = flat.loc[this_cycle].set_index(INDEX_NAMES).sort_index()
+        if train.empty or test.empty:
+            raise RuntimeError(f"Cycle {participant_id}/{cycle_id} has no train or test rows.")
         scaler = _fit_hormone_scaler(train)
         train = _apply_hormone_scaler(train, scaler)
         test = _apply_hormone_scaler(test, scaler)
@@ -135,8 +152,10 @@ def get_lopo_splits(frame: pd.DataFrame) -> Iterator[tuple[pd.DataFrame, pd.Data
         test = _apply_age_scaler(test, age_scaler)
         train = _add_missingness_indicators(train)
         test = _add_missingness_indicators(test)
-        train.attrs["held_out"] = held_out
-        test.attrs["held_out"] = held_out
+        train.attrs["held_out"] = participant_id
+        test.attrs["held_out"] = participant_id
+        train.attrs["held_out_cycle"] = cycle_id
+        test.attrs["held_out_cycle"] = cycle_id
         train.attrs["hormone_scaler"] = scaler
         test.attrs["hormone_scaler"] = scaler
         yield train, test
@@ -160,7 +179,11 @@ def train_lightgbm(train: pd.DataFrame, test: pd.DataFrame, feature_set: str) ->
     """Fit LightGBM with missing values left as NaN. Return test probabilities."""
     from lightgbm import LGBMClassifier
 
-    features = [column for column in _model_features(feature_set) if train[column].notna().any()]
+    features = [
+        column
+        for column in _model_features(feature_set)
+        if column in train.columns and train[column].notna().any()
+    ]
     model = LGBMClassifier(
         n_estimators=80,
         learning_rate=0.05,
@@ -212,9 +235,9 @@ def apply_causal_filter(
 
 
 def compare_model_predictions(frame: pd.DataFrame) -> pd.DataFrame:
-    """Train wearable-only and multimodal versions of all three models on each held-out person."""
+    """Train each model on the other women plus this woman's finished cycles, then score the next cycle."""
     pieces: list[pd.DataFrame] = []
-    for train, test in get_lopo_splits(frame):
+    for train, test in get_past_cycle_splits(frame):
         base_rate = float(train["fertile_window"].mean())
         for feature_set in ("wearable", "multimodal"):
             logistic = train_logistic_baseline(train, test, feature_set)
@@ -294,19 +317,6 @@ def launch_cycle_dashboard(results_dir: str | Path | None = None) -> None:
     open_dashboard(results_dir, start_server=True)
 
 
-def _participant_ids(frame: pd.DataFrame) -> list[object]:
-    """List participants once, numeric ids first, in numeric order."""
-    identifiers = frame.index.get_level_values("participant_id").unique().tolist()
-
-    def sort_key(value: object) -> tuple[int, object]:
-        try:
-            return (0, int(value))
-        except (TypeError, ValueError):
-            return (1, str(value))
-
-    return sorted(identifiers, key=sort_key)
-
-
 def _participant_ages(hormones: pd.DataFrame, data_dir: Path) -> pd.DataFrame:
     """Age in the participant's first study year, from demographic.csv."""
     demographic = _read_table(data_dir, "demographic")
@@ -345,7 +355,7 @@ def _fit_hormone_scaler(train: pd.DataFrame) -> dict[str, dict[str, float]]:
 
 
 def _apply_hormone_scaler(frame: pd.DataFrame, scaler: dict[str, dict[str, float]]) -> pd.DataFrame:
-    """Scale hormones with a frozen training mean and standard deviation. Missing values stay missing."""
+    """Scale hormones, and the past-cycle mean, with the training mean and spread. Missing values stay missing."""
     scaled = frame.copy()
     for column, params in scaler.items():
         std = params["std"]
@@ -354,6 +364,14 @@ def _apply_hormone_scaler(frame: pd.DataFrame, scaler: dict[str, dict[str, float
             scaled[f"{column}_scaled"] = np.nan
         else:
             scaled[f"{column}_scaled"] = (values - params["mean"]) / std
+        history = f"{column}_history"
+        if history not in scaled.columns:
+            continue
+        past = pd.to_numeric(scaled[history], errors="coerce")
+        if std == 0 or pd.isna(std):
+            scaled[f"{column}_history_scaled"] = np.nan
+        else:
+            scaled[f"{column}_history_scaled"] = (past - params["mean"]) / std
     return scaled
 
 
@@ -361,6 +379,7 @@ def _add_missingness_indicators(frame: pd.DataFrame) -> pd.DataFrame:
     """Add a 1/0 flag for each hormone and wearable z-score that is missing today."""
     flagged = frame.copy()
     candidates = [*HORMONE_COLUMNS, "rhr", *[f"{name}_z" for name in WEARABLE_COLUMNS]]
+    candidates.extend(f"{column}_history" for column in HORMONE_COLUMNS)
     columns = [column for column in candidates if column in flagged.columns]
     for column in columns:
         flagged[f"is_missing_{column}"] = flagged[column].isna().astype(int)
@@ -373,7 +392,8 @@ def _model_features(feature_set: str) -> list[str]:
     if feature_set == "wearable":
         return wearable
     if feature_set == "multimodal":
-        return [*wearable, *[f"{column}_scaled" for column in HORMONE_COLUMNS]]
+        history = [f"{column}_history_scaled" for column in HORMONE_COLUMNS]
+        return [*wearable, *[f"{column}_scaled" for column in HORMONE_COLUMNS], *history]
     raise ValueError(f"Unknown feature set {feature_set!r}.")
 
 
@@ -399,7 +419,11 @@ def _forward_filled(frame: pd.DataFrame, features: list[str]) -> pd.DataFrame:
 
 def _day_is_observed(frame: pd.DataFrame, feature_set: str) -> pd.Series:
     """True when at least one wearable or hormone in the set was measured today, before any fill."""
-    columns = [column for column in _model_features(feature_set) if column != "age_scaled"]
+    columns = [
+        column
+        for column in _model_features(feature_set)
+        if column != "age_scaled" and "_history" not in column and column in frame.columns
+    ]
     return frame[columns].notna().any(axis=1)
 
 
@@ -672,6 +696,11 @@ def _pdg_confirms(cycle: pd.DataFrame, ovulation: int) -> bool:
             return True
         previous = int(day)
     return False
+
+
+def _past_mean(values: pd.Series) -> pd.Series:
+    """Mean of the earlier values in this series. The current row is excluded."""
+    return values.shift(1).expanding(min_periods=1).mean()
 
 
 def _expanding_z(values: pd.Series) -> pd.Series:

@@ -15,7 +15,7 @@ from plotly.subplots import make_subplots
 
 ALERT_THRESHOLD = 0.5
 DISPLAY_MODEL = "lightgbm"
-DISPLAY_MODEL_NAME = "LightGBM, leave-one-participant-out"
+DISPLAY_MODEL_NAME = "LightGBM, earlier cycles kept"
 FORECAST_MODEL_NAME = "Ridge regression, leave-one-participant-out"
 DIAGNOSIS_MODELS = (
     ("logistic", "Logistic regression"),
@@ -1034,7 +1034,9 @@ def _render_same_day(
     st.caption(
         "Asks whether today is a fertile day, using only measurements through that day. "
         "Compares nightly wearables (skin temperature, resting heart rate, HRV, sleep) with the same signals plus urinary E3G, LH, and PdG. "
-        "Uses causal within-subject baselines, cycle-level missing-data filters, and leave-one-participant-out validation. "
+        "Uses causal within-subject baselines and cycle-level missing-data filters. "
+        "A later cycle is scored by a model trained on the other women and on her finished cycles. "
+        "Those finished cycles also supply her past E3G, LH, and PdG. "
         "Logistic regression, LightGBM, and a causal filter are scored on F2, missed fertile days, Brier score, and alert timing. "
         "LightGBM is the model shown. "
         "Dataset: McPhases based synthetic data."
@@ -1295,8 +1297,8 @@ def _show_accuracy(directory: Path) -> None:
         st.info(f"The saved comparison has no {DISPLAY_MODEL_NAME} scores. Run python main.py again.")
         return
     st.caption(
-        f"{DISPLAY_MODEL_NAME} scores, the same model as the chart, counted over every held-out cycle. "
-        "Each person was scored by a model trained on the others. Age is included. A day is called fertile at 0.5."
+        f"{DISPLAY_MODEL_NAME} scores, the same model as the chart, counted over every cycle. "
+        "A later cycle is trained on the other women and on her finished cycles. Age is included. A day is called fertile at 0.5."
     )
     header = st.columns([2.4, 1, 1])
     header[1].markdown("**Wearables only**")
