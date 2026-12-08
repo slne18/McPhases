@@ -443,10 +443,57 @@ def _prediction_frame(
     return piece
 
 
+def keep_short_fertile_run(days: list[int], raw_called: list[bool]) -> list[bool]:
+    """Keep one day below 0.5 when the fertile run so far is shorter than five days.
+
+    Today uses only earlier days. Yesterday must be a real call. A second day below 0.5 stays unflagged.
+    """
+    called: list[bool] = []
+    streak = 0
+    yesterday_called = False
+    yesterday_kept = False
+    previous: int | None = None
+    for day, is_raw in zip(days, raw_called):
+        contiguous = previous is not None and int(day) == int(previous) + 1
+        if not contiguous:
+            streak = 0
+            yesterday_called = False
+            yesterday_kept = False
+        if is_raw:
+            called.append(True)
+            streak += 1
+            yesterday_called = True
+            yesterday_kept = False
+        elif yesterday_called and not yesterday_kept and streak < 5:
+            called.append(True)
+            streak += 1
+            yesterday_called = True
+            yesterday_kept = True
+        else:
+            called.append(False)
+            streak = 0
+            yesterday_called = False
+            yesterday_kept = False
+        previous = int(day)
+    return called
+
+
+def _called_fertile(group: pd.DataFrame, threshold: float) -> pd.Series:
+    """Call a day fertile at the threshold, then keep one short-run day from earlier calls only."""
+    called = group["probability"] >= threshold
+    kept = called.copy()
+    for _, cycle in group.groupby(["participant_id", "cycle_id"], sort=False):
+        cycle = cycle.sort_values("cycle_day")
+        days = [int(day) for day in cycle["cycle_day"]]
+        flags = [bool(flag) for flag in called.loc[cycle.index]]
+        kept.loc[cycle.index] = keep_short_fertile_run(days, flags)
+    return kept
+
+
 def _score_predictions(group: pd.DataFrame, model: str, feature_set: str, threshold: float) -> dict[str, object]:
     """F2, fertile-window miss rate, Brier score, and how early the first alert arrives."""
     label = group["fertile_window"].astype(int)
-    called = group["probability"] >= threshold
+    called = _called_fertile(group, threshold)
     true_positive = int((called & label.eq(1)).sum())
     false_positive = int((called & label.eq(0)).sum())
     false_negative = int((~called & label.eq(1)).sum())
@@ -476,7 +523,7 @@ def _onset_lead_times(group: pd.DataFrame, threshold: float) -> pd.Series:
     labeled = group.dropna(subset=["ovulation_day"])
     for _, cycle in labeled.groupby(["participant_id", "cycle_id"], sort=False):
         onset = int(cycle["ovulation_day"].iloc[0]) - 5
-        alerts = cycle.loc[cycle["probability"] >= threshold, "cycle_day"]
+        alerts = cycle.loc[_called_fertile(cycle, threshold), "cycle_day"]
         leads.append(float("nan") if alerts.empty else float(onset - int(alerts.min())))
     return pd.Series(leads, dtype="float64")
 

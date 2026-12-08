@@ -271,10 +271,12 @@ def describe_selected_day(
     hormone_probability: float | None,
     in_true_window: bool,
     has_ovulation: bool,
+    wearable_kept: bool = False,
+    hormone_kept: bool = False,
 ) -> str:
     """State whether the selected day is called fertile, using scores through that day."""
-    wearable = _call_phrase("Wearables only", wearable_probability)
-    hormones = _call_phrase("Wearables + hormones", hormone_probability)
+    wearable = _call_phrase("Wearables only", wearable_probability, wearable_kept)
+    hormones = _call_phrase("Wearables + hormones", hormone_probability, hormone_kept)
     if not has_ovulation:
         truth = "This cycle has no confirmed ovulation, so it has no true fertile window."
     elif in_true_window:
@@ -565,17 +567,28 @@ def no_alert_note(days: list[int], probabilities: list[float | None]) -> str | N
     return f"No alert. Highest score {score:.2f} on day {day}"
 
 
+def _fertile_calls(
+    days: list[int],
+    probabilities: list[float | None],
+    threshold: float = ALERT_THRESHOLD,
+) -> list[bool]:
+    """Call a day fertile at 0.5, and keep one short-run day using only earlier calls."""
+    from methods import keep_short_fertile_run
+
+    raw = [probability is not None and probability >= threshold for probability in probabilities]
+    return keep_short_fertile_run(days, raw)
+
+
 def fertile_call_spans(
     days: list[int],
     probabilities: list[float | None],
     threshold: float = ALERT_THRESHOLD,
 ) -> list[tuple[int, int]]:
-    """Group days whose score is at or above 0.5."""
+    """Group fertile calls, including a day kept because the run so far is shorter than 5 days."""
     spans: list[tuple[int, int]] = []
     start: int | None = None
     previous: int | None = None
-    for day, probability in zip(days, probabilities):
-        called = probability is not None and probability >= threshold
+    for day, called in zip(days, _fertile_calls(days, probabilities, threshold)):
         if called and start is None:
             start = day
         if called:
@@ -1059,6 +1072,8 @@ def _render_same_day(
             multimodal_probability[today_index],
             day_is_in_spans(current_day, truth_spans),
             ovulation_day is not None,
+            _day_is_kept(days, wearable_probability, current_day),
+            _day_is_kept(days, multimodal_probability, current_day),
         )
     )
     wearable_note = no_alert_note(days, wearable_probability)
@@ -1066,8 +1081,14 @@ def _render_same_day(
     true_note = None if truth_spans else "No ovulation, so no true window"
     st.write(describe_windows(wearable_spans, truth_spans, hormone_spans, wearable_note, true_note, hormone_note))
     columns = st.columns(3)
-    columns[0].metric("Wearables only", _call_label(wearable_probability[today_index]))
-    columns[1].metric("Wearables + hormones", _call_label(multimodal_probability[today_index]))
+    columns[0].metric(
+        "Wearables only",
+        _call_label(wearable_probability[today_index], _day_is_kept(days, wearable_probability, current_day)),
+    )
+    columns[1].metric(
+        "Wearables + hormones",
+        _call_label(multimodal_probability[today_index], _day_is_kept(days, multimodal_probability, current_day)),
+    )
     columns[2].metric("True window", _truth_label(current_day, truth_spans, ovulation_day is not None))
     legend = range_legend_html(age, ovulation_day)
     if legend:
@@ -1087,6 +1108,8 @@ def _render_same_day(
         st.caption(age_note)
     st.caption(
         "The score runs from 0 to 1. At 0.5 or above, that model calls the day fertile. "
+        "If the fertile run so far is shorter than 5 days, the next day is kept fertile even below 0.5 and marked as kept. "
+        "A second day below 0.5 is left unflagged. That decision uses only days already seen. "
         "The score on each day uses only measurements collected through that day. "
         "The three window rows stay on their own lines, so overlapping days do not mix colors."
     )
@@ -1298,7 +1321,8 @@ def _show_accuracy(directory: Path) -> None:
         return
     st.caption(
         f"{DISPLAY_MODEL_NAME} scores, the same model as the chart, counted over every cycle. "
-        "A later cycle is trained on the other women and on her finished cycles. Age is included. A day is called fertile at 0.5."
+        "A later cycle is trained on the other women and on her finished cycles. Age is included. "
+        "A day is called fertile at 0.5. One following day is kept fertile when the run so far is shorter than 5 days."
     )
     header = st.columns([2.4, 1, 1])
     header[1].markdown("**Wearables only**")
@@ -1736,19 +1760,34 @@ def _add_window_lanes(
             )
 
 
-def _call_label(probability: float | None) -> str:
+def _day_is_kept(days: list[int], probabilities: list[float | None], day: int) -> bool:
+    """True when this day is fertile only because the run so far is shorter than 5 days."""
+    index = days.index(day)
+    probability = probabilities[index]
+    raw = probability is not None and probability >= ALERT_THRESHOLD
+    return _fertile_calls(days, probabilities)[index] and not raw
+
+
+def _call_label(probability: float | None, kept: bool = False) -> str:
     """Turn one day's score into Fertile or Not fertile."""
     if probability is None:
         return "No score"
+    if kept:
+        return f"Kept fertile ({probability:.2f})"
     if probability >= ALERT_THRESHOLD:
         return f"Fertile ({probability:.2f})"
     return f"Not fertile ({probability:.2f})"
 
 
-def _call_phrase(name: str, probability: float | None) -> str:
+def _call_phrase(name: str, probability: float | None, kept: bool = False) -> str:
     """Write one model's call for the selected day."""
     if probability is None:
         return f"{name} has no score for this day."
+    if kept:
+        return (
+            f"{name} keeps it fertile (score {probability:.2f}). "
+            "The fertile run so far is shorter than 5 days."
+        )
     call = "fertile" if probability >= ALERT_THRESHOLD else "not fertile"
     return f"{name} calls it {call} (score {probability:.2f})."
 
