@@ -1106,13 +1106,18 @@ def _render_abnormality() -> None:
         "The panel is LH, FSH, estradiol, testosterone, AMH, TSH, and prolactin, plus age. "
         "Logistic regression, LightGBM, and a random forest are trained leave-one-participant-out. "
         "A diagnosis held by only one participant is removed before training. "
-        "The models are scored on macro F2, balanced accuracy, MCC, PR-AUC, ROC-AUC, and Brier, plus recall for each diagnosis. "
+        "The models are scored on macro F2, balanced accuracy, MCC, PR-AUC, ROC-AUC, and Brier, plus recall and precision for each diagnosis. "
         f"{best_name} has the highest F2. "
         "Dataset: data.mendeley.com — CC-BY 4.0."
     )
     _render_diagnosis_scores(comparison)
-    st.plotly_chart(_diagnosis_recall_figure(per_class), width="stretch")
+    st.plotly_chart(_diagnosis_rate_figure(per_class, "recall", "Recall", "Share of each diagnosis that was caught"), width="stretch")
     st.caption("Recall is the share of women with that diagnosis who were caught. Sensitivity is this same share.")
+    st.plotly_chart(
+        _diagnosis_rate_figure(per_class, "precision", "Precision", "Share of the named diagnoses that were correct"),
+        width="stretch",
+    )
+    st.caption("Precision is the share of women given a diagnosis who actually have it.")
 
 
 def _render_diagnosis_scores(comparison: pd.DataFrame) -> None:
@@ -1171,8 +1176,8 @@ def _diagnosis_score(row: pd.DataFrame, column: str) -> str:
     return f"{value:.3f}"
 
 
-def _diagnosis_recall_figure(per_class: pd.DataFrame) -> go.Figure:
-    """Grouped recall of the three diagnosis models. The single-row class is left off the axis."""
+def _diagnosis_rate_figure(per_class: pd.DataFrame, column: str, axis_title: str, title: str) -> go.Figure:
+    """Grouped per-diagnosis rate for the three models. The single-row class is left off the axis."""
     shown = per_class.loc[per_class["diagnosis"] != "Other"]
     figure = go.Figure()
     for model, name in DIAGNOSIS_MODELS:
@@ -1182,18 +1187,18 @@ def _diagnosis_recall_figure(per_class: pd.DataFrame) -> go.Figure:
                 name=name,
                 orientation="h",
                 y=[DIAGNOSIS_SHORT.get(label, label) for label in rows["diagnosis"]],
-                x=rows["recall"],
-                hovertemplate="%{y}<br>" + name + " recall %{x:.0%}<extra></extra>",
+                x=rows[column],
+                hovertemplate="%{y}<br>" + name + " " + axis_title.lower() + " %{x:.1%}<extra></extra>",
             )
         )
     figure.update_layout(
         barmode="group",
         height=460,
-        xaxis=dict(title="Recall", range=[0, 1.05], tickformat=".0%"),
+        xaxis=dict(title=axis_title, range=[0, 1.05], tickformat=".0%"),
         yaxis=dict(autorange="reversed"),
         legend=dict(orientation="h", yanchor="top", y=-0.18, x=0),
         margin=dict(l=150, r=24, t=36, b=70),
-        title="Share of each diagnosis that was caught",
+        title=title,
     )
     _apply_chart_theme(figure)
     return figure
