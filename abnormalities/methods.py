@@ -53,15 +53,11 @@ _RATIO_EPSILON = 1e-6
 _RARE_CLASS_COUNT = 5
 LOG_HORMONES = ("amh", "lh", "fsh", "prolactin", "estradiol")
 # T3 and T4 are left out: the sheet mixes free and total assays. TSH is the thyroid marker.
+# AMH, LH, FSH, prolactin, and estradiol enter once, as log(1 + x). The raw value is not a second copy.
 MODEL_FEATURES = [
     "age",
-    "lh",
-    "fsh",
-    "estradiol",
     "testosterone",
-    "amh",
     "tsh",
-    "prolactin",
     "lh_fsh_ratio",
     "estradiol_fsh_ratio",
     "log_amh",

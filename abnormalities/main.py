@@ -72,10 +72,10 @@ def _check_lopo(frame: pd.DataFrame) -> None:
     if train_median == full_median:
         raise RuntimeError("Holding out the highest prolactin did not change the training median.")
     transformed = transform_linear_fold(test, preprocessor)
-    if float(transformed["is_missing_lh"].iloc[0]) != 1.0:
+    if float(transformed["is_missing_log_lh"].iloc[0]) != 1.0:
         raise RuntimeError("A lab that was never measured was not flagged missing.")
-    filled_lh = test["lh"].fillna(preprocessor["medians"]["lh"])
-    if not pd.isna(test["lh"].iloc[0]) or float(filled_lh.iloc[0]) != float(preprocessor["medians"]["lh"]):
+    filled_lh = test["log_lh"].fillna(preprocessor["medians"]["log_lh"])
+    if not pd.isna(test["log_lh"].iloc[0]) or float(filled_lh.iloc[0]) != float(preprocessor["medians"]["log_lh"]):
         raise RuntimeError("The held-out row was filled with something other than the training median.")
     print(
         f"Held out {held['participant_id']} prolactin {held['prolactin']:.1f}. "
