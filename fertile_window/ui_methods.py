@@ -16,7 +16,7 @@ from plotly.subplots import make_subplots
 ALERT_THRESHOLD = 0.5
 DISPLAY_MODEL = "lightgbm"
 DISPLAY_MODEL_NAME = "LightGBM, earlier cycles kept"
-FORECAST_MODEL_NAME = "Ridge regression, leave-one-participant-out"
+FORECAST_MODEL_NAME = "Ridge regression, earlier cycles kept"
 DIAGNOSIS_MODELS = (
     ("logistic", "Logistic regression"),
     ("lightgbm", "LightGBM"),
@@ -1230,9 +1230,9 @@ def _render_forecast(
     st.markdown(f"**Model: {FORECAST_MODEL_NAME}**")
     st.caption(
         "Asks when the fertile window will fall, for wearables alone and for wearables plus hormones. "
-        "Ridge regression is trained on the other participants and predicts the ovulation day. "
-        "The starting date blends this person's finished cycles with their average. With no finished cycle, it uses that average alone. "
-        "Measurements through today can still move the date. The window is the six days ending that day, and a finished cycle supplies the shape of the expected curves. "
+        "Ridge regression predicts the ovulation day. A later cycle is trained on the other women and on her finished cycles. "
+        "The first guessed ovulation day blends her finished cycles with the other women. With no finished cycle, it uses their average alone. "
+        "Measurements through today can still move the first guessed ovulation day. The window is the six days ending on the predicted ovulation day, and a finished cycle supplies the shape of the expected curves. "
         "A survival model was compared. Ridge was more accurate overall and is the model shown. "
         "Dataset: McPhases based synthetic data."
     )
@@ -1322,9 +1322,9 @@ def _show_forecast_accuracy(directory: Path) -> None:
         st.info(f"The saved forecast has no {FORECAST_MODEL_NAME} scores. Run python forecast.py again.")
         return
     st.caption(
-        f"{FORECAST_MODEL_NAME} scores, counted over every held-out cycle. "
-        "Each person was scored by a model trained on the others. "
-        "The starting date blends a person's finished cycles with the other participants, then shifts by age."
+        f"{FORECAST_MODEL_NAME} scores, counted over every cycle. "
+        "A later cycle is trained on the other women and on her finished cycles. "
+        "The first guessed ovulation day blends those finished cycles with the other women, then shifts by age."
     )
     header = st.columns([2.4, 1, 1])
     header[1].markdown("**Wearables only**")

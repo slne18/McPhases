@@ -1,18 +1,18 @@
 """Forecast the fertile window from past cycles and the days observed so far.
 
-The forecast starts from a blend of this person's earlier ovulation days and
-the average of the other participants, then shifts that date by age. With no
+The first guessed ovulation day is a blend of this person's earlier ovulation days and
+the average of the other participants, then shifted by age. With no
 finished cycle, it uses the average and age. The fertile window is the six
-days ending on the predicted ovulation day. Measurements through today can move that date. Each signal
+days ending on the predicted ovulation day. Measurements through today can move the first guessed ovulation day. Each signal
 learns, from the training participants, how many days it usually leads or lags
 ovulation, and how much to trust it.
 
 Wearables only sees temperature, resting heart rate, and HRV. Wearables plus
 hormones also sees E3G, LH, and PdG. Neither one sees the rest of the open cycle.
 
-Training reads data/ with leave-one-participant-out. The person being scored
-is left out of the fit. Their own earlier finished cycles enter the starting
-date blend and supply the shape of the expected hormone and wearable curves.
+Training scores one cycle at a time. The other women stay in the fit, and so
+do this woman's finished cycles. Those finished cycles also enter the ovulation-day
+blend and supply the shape of the expected hormone and wearable curves.
 The first cycle has no earlier curve, so it uses the other participants. For
 each day already reached, the last days through today raise
 or lower that shape. A new day can move the curve.
@@ -82,13 +82,13 @@ SURVIVAL_LAST_DAY = 40
 
 
 def main() -> None:
-    """Fit both forecasts with leave-one-participant-out and score each held-out person."""
+    """Fit both forecasts one cycle at a time and score that cycle."""
     root = Path(__file__).resolve().parent
     frame = normalize_per_participant(load_mcphases_dataset(root / "data"))
     rows = build_forecast_rows(frame)
     _assert_day_ignores_the_future(frame)
     _assert_history_is_only_earlier_cycles(rows)
-    predictions, trajectories, survival_predictions, weights = _fit_lopo(frame, rows)
+    predictions, trajectories, survival_predictions, weights = _fit_past_cycles(frame, rows)
     metrics = score_forecast(predictions)
     survival_metrics = score_forecast(survival_predictions)
     results = root / "results"
@@ -103,38 +103,42 @@ def main() -> None:
     _print_model_comparison(metrics, survival_metrics)
 
 
-def _fit_lopo(
+def _fit_past_cycles(
     frame: pd.DataFrame,
     rows: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Fit ridge and survival on everyone except one person, then score that person."""
+    """Fit ridge and survival on the other women plus her finished cycles, then score the next cycle."""
     ridge_parts: list[pd.DataFrame] = []
     trajectory_parts: list[pd.DataFrame] = []
     survival_parts: list[pd.DataFrame] = []
     weight_parts: list[pd.DataFrame] = []
-    participants = _held_out_ids(frame)
-    for number, held_out in enumerate(participants, start=1):
-        print(f"Held-out participant {held_out} ({number} of {len(participants)})", flush=True)
-        train, test, train_rows, test_rows = _split_one_participant(frame, rows, held_out)
+    checked_blend = False
+    cycle_start = frame.reset_index().groupby(["participant_id", "cycle_id"], sort=False)["day_in_study"].min()
+    for number, ((participant_id, cycle_id), start) in enumerate(cycle_start.items(), start=1):
+        print(f"Held-out cycle {participant_id}/{cycle_id} ({number} of {len(cycle_start)})", flush=True)
+        train, test, history, train_rows, test_rows = _split_one_cycle(frame, rows, participant_id, cycle_id, float(start))
         population, tau, _e3g_fill = _timing_prior(train)
         models = fit_forecast_models(train_rows, shrink_tau=tau, population=population)
         predicted = predict_forecast(models, test_rows)
-        if number == 1:
+        if not checked_blend and int(test_rows["n_past_ovulatory"].max()) > 0:
             _assert_blend_matches_survival_formula(test_rows, models["past cycles"]["fill"])
+            checked_blend = True
         template = signal_template(train)
         luteal_length = float(models["past cycles"]["fill"]["past_luteal_mean"])
-        shapes = earlier_cycle_shapes(test)
-        _assert_earlier_cycle_supplies_the_shape(test, shapes)
+        seen = pd.concat([history, test]).sort_index()
+        shapes = earlier_cycle_shapes(seen)
+        _assert_earlier_cycle_supplies_the_shape(seen, shapes)
         curves = expected_future_levels(predicted, test, template, luteal_length, shapes)
         if number == 1:
             _assert_curve_ignores_later_days(test, predicted, template, luteal_length, shapes)
         ridge_parts.append(predicted)
         trajectory_parts.append(curves)
-        weight_parts.append(_fold_weights(models, held_out))
+        weight_parts.append(_fold_weights(models, participant_id))
         survival = fit_survival_models(train)
         if number == 1:
             assert_survival_ignores_the_future(survival, test)
-        survival_parts.append(predict_survival(survival, test))
+        survived = predict_survival(survival, seen)
+        survival_parts.append(survived[survived["cycle_id"] == int(cycle_id)])
     return (
         pd.concat(ridge_parts, ignore_index=True),
         pd.concat(trajectory_parts, ignore_index=True),
@@ -143,30 +147,34 @@ def _fit_lopo(
     )
 
 
-def _split_one_participant(
+def _split_one_cycle(
     frame: pd.DataFrame,
     rows: pd.DataFrame,
-    held_out: object,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Keep one person for testing. Their rows are absent from the fit."""
-    is_test = frame.index.get_level_values("participant_id") == held_out
-    train = frame.loc[~is_test]
-    test = frame.loc[is_test]
-    train_rows = rows[rows["participant_id"] != held_out]
-    test_rows = rows[rows["participant_id"] == held_out]
+    participant_id: object,
+    cycle_id: object,
+    start: float,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Hold out one cycle. Training keeps the other women and this woman's earlier cycles."""
+    person = frame.index.get_level_values("participant_id") == participant_id
+    this_cycle = person & (frame.index.get_level_values("cycle_id") == cycle_id)
+    earlier = person & (frame["day_in_study"].to_numpy() < start)
+    if bool(this_cycle.any() and (frame.loc[this_cycle, "day_in_study"] < start).any()):
+        raise RuntimeError(f"Cycle {participant_id}/{cycle_id} overlaps an earlier cycle.")
+    train = frame.loc[~person | earlier]
+    test = frame.loc[this_cycle]
+    history = frame.loc[earlier]
+    train_keys = set(zip(train.reset_index()["participant_id"], train.reset_index()["cycle_id"].astype(int)))
+    test_keys = set(zip(test.reset_index()["participant_id"], test.reset_index()["cycle_id"].astype(int)))
+    row_keys = list(zip(rows["participant_id"], rows["cycle_id"].astype(int)))
+    train_rows = rows.loc[[key in train_keys for key in row_keys]]
+    test_rows = rows.loc[[key in test_keys for key in row_keys]]
     if train.empty or test.empty or train_rows.empty or test_rows.empty:
-        raise RuntimeError(f"Participant {held_out} could not be split into train and test.")
-    if (train.index.get_level_values("participant_id") == held_out).any() or (train_rows["participant_id"] == held_out).any():
-        raise RuntimeError(f"Participant {held_out} was used to fit the forecast.")
-    if not (test_rows["participant_id"] == held_out).all():
-        raise RuntimeError(f"The test rows for participant {held_out} include someone else.")
-    return train, test, train_rows, test_rows
-
-
-def _held_out_ids(frame: pd.DataFrame) -> list[object]:
-    """List participants once, numeric ids first."""
-    identifiers = frame.index.get_level_values("participant_id").unique().tolist()
-    return sorted(identifiers, key=lambda value: (0, int(value)) if str(value).isdigit() else (1, str(value)))
+        raise RuntimeError(f"Cycle {participant_id}/{cycle_id} has no train or test rows.")
+    if test_keys & train_keys:
+        raise RuntimeError(f"Cycle {participant_id}/{cycle_id} was used to fit its own forecast.")
+    if int(test_rows["n_past"].max()) > 0 and history.empty:
+        raise RuntimeError(f"Cycle {participant_id}/{cycle_id} counts a past cycle that is not in training.")
+    return train, test, history, train_rows, test_rows
 
 
 def _fold_weights(models: dict[str, dict[str, object]], held_out: object) -> pd.DataFrame:
@@ -477,10 +485,10 @@ def _prior(rows: pd.DataFrame, fill: dict[str, float]) -> np.ndarray:
 
 
 def _assert_blend_matches_survival_formula(rows: pd.DataFrame, fill: dict[str, float]) -> None:
-    """A finished cycle is pulled toward the other participants. Cycle 1 stays on their average."""
-    first = rows[rows["n_past_ovulatory"] == 0].iloc[[0]]
-    if abs(float(_prior(first, fill)[0]) - float(fill["past_ovulation_mean"])) > 1e-6:
-        raise RuntimeError("The blended forecast moved cycle 1 off the other participants.")
+    """A finished cycle is pulled toward the training average. A cycle with no history stays on that average."""
+    first = rows[rows["n_past_ovulatory"] == 0]
+    if not first.empty and abs(float(_prior(first.iloc[[0]], fill)[0]) - float(fill["past_ovulation_mean"])) > 1e-6:
+        raise RuntimeError("The blended forecast moved a first cycle off the training average.")
     later = rows[rows["n_past_ovulatory"] > 0]
     if later.empty:
         return
@@ -499,7 +507,7 @@ def _deltas(
     fill: dict[str, float],
     shifts: dict[str, float],
 ) -> np.ndarray:
-    """How far each signal's implied ovulation day sits from the past-cycle date. Unseen signals are zero."""
+    """How far each signal's implied ovulation day sits from the first guessed ovulation day. Unseen signals are zero."""
     prior = _prior(rows, fill)
     columns = []
     for signal in signals:
@@ -743,7 +751,7 @@ def _print_curve_example(trajectories: pd.DataFrame) -> None:
 
 def _print_metrics(metrics: pd.DataFrame, weights: pd.DataFrame) -> None:
     """Print the held-out errors and the median weight each signal received."""
-    print("Leave-one-participant-out. Each person was scored by a model fit on the others.")
+    print("Each cycle was scored by a model fit on the other women and on her finished cycles.")
     print("Median absolute error of the predicted ovulation day. The window is the six days ending that day.")
     print(f"{'horizon':<24} {'past cycles':>14} {'wearables only':>16} {'hormones + wearables':>22}")
     for horizon in HORIZONS:
@@ -752,7 +760,7 @@ def _print_metrics(metrics: pd.DataFrame, weights: pd.DataFrame) -> None:
             row = metrics[(metrics["feature_set"] == feature_set) & (metrics["horizon"] == horizon)].iloc[0]
             cells.append(f"{row.median_abs_error_days:.1f}")
         print(f"{horizon:<24} {cells[0]:>14} {cells[1]:>16} {cells[2]:>22}")
-    print("Median signal weight across folds (0 means the past-cycle date is left unchanged):")
+    print("Median signal weight across folds (0 means the first guessed ovulation day is left unchanged):")
     for signal, group in weights.groupby("signal", sort=False):
         if signal == "age":
             print(f"  {'age':<16} weight {group['weight'].median():5.2f}  days per year from the training mean")
@@ -763,7 +771,7 @@ def _print_metrics(metrics: pd.DataFrame, weights: pd.DataFrame) -> None:
 
 def _print_model_comparison(ridge: pd.DataFrame, survival: pd.DataFrame) -> None:
     """Median absolute error of the ridge forecast and the survival forecast."""
-    print("Median absolute error of the predicted ovulation day on held-out participants.")
+    print("Median absolute error of the predicted ovulation day.")
     print(f"{'horizon':<24} {'ridge wearables':>16} {'survival wearables':>20} {'ridge hormones':>16} {'survival hormones':>20}")
     for horizon in HORIZONS:
         cells = []
