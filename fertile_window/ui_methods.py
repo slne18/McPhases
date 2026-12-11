@@ -141,13 +141,13 @@ def accuracy_comparison(metrics: pd.DataFrame, separation: pd.DataFrame | None =
             "F2",
             _score(wearable["f2"]),
             _score(hormones["f2"]),
-            "One number for catching fertile days while limiting extra alerts. Misses count more than extra alerts. Higher is better.",
+            "Unweighted mean of each woman's F2. Misses count more than extra alerts. Higher is better.",
         ),
         _comparison_row(
             "Score error",
             _score(wearable["brier"]),
             _score(hormones["brier"]),
-            "Average squared gap between the score and the truth: 1 on a fertile day, 0 otherwise. Lower is better.",
+            "Unweighted mean of each woman's average squared gap between the score and the truth. Lower is better.",
         ),
     ]
     wearable_gap = _metric_row(separation, "wearable") if separation is not None else None
@@ -376,7 +376,7 @@ def describe_forecast(
     """Name the day, the two forecast windows, and the labeled window."""
     truth = format_spans(true_spans) if true_spans else "none"
     return (
-        f"Day {current_day}. Dashed lines are the expected levels after today, using this person's earlier cycle when there is one. "
+        f"Day {current_day}. Dashed lines are the expected levels after today. The shape blends her finished cycles with the other women. "
         f"Blue window, wearables only: {_span_text(wearable_span)}. "
         f"Yellow window, wearables + hormones: {_span_text(hormone_span)}. "
         f"Green window, true window: {truth}."
@@ -1232,7 +1232,7 @@ def _render_forecast(
         "Asks when the fertile window will fall, for wearables alone and for wearables plus hormones. "
         "Ridge regression predicts the ovulation day. A later cycle is trained on the other women and on her finished cycles. "
         "The first guessed ovulation day blends her finished cycles with the other women. With no finished cycle, it uses their average alone. "
-        "Measurements through today can still move the first guessed ovulation day. The window is the six days ending on the predicted ovulation day, and a finished cycle supplies the shape of the expected curves. "
+        "Measurements through today can still move the first guessed ovulation day. The window is the six days ending on the predicted ovulation day. The expected curves blend her finished cycles with the other women, and more of her cycles pull that shape toward her. "
         "A survival model was compared. Ridge was more accurate overall and is the model shown. "
         "Dataset: McPhases based synthetic data."
     )
@@ -1353,7 +1353,7 @@ def _show_accuracy(directory: Path) -> None:
         st.info(f"The saved comparison has no {DISPLAY_MODEL_NAME} scores. Run python main.py again.")
         return
     st.caption(
-        f"{DISPLAY_MODEL_NAME} scores, the same model as the chart, counted over every cycle. "
+        f"{DISPLAY_MODEL_NAME} scores, the same model as the chart. F2 and the score error are the unweighted mean across women. "
         "A later cycle is trained on the other women and on her finished cycles. Age is included. A day is called fertile at 0.5."
     )
     header = st.columns([2.4, 1, 1])

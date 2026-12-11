@@ -255,7 +255,7 @@ def evaluate_asymmetric_metrics(
     predictions: pd.DataFrame,
     threshold: float = DECISION_THRESHOLD,
 ) -> pd.DataFrame:
-    """Score missed fertile days more heavily than false alarms. A day is called fertile at probability 0.5."""
+    """Macro F2 and Brier across women. A day is called fertile at probability 0.5."""
     rows = [
         _score_predictions(group, model, feature_set, threshold)
         for (model, feature_set), group in predictions.groupby(["model", "feature_set"], sort=False)
@@ -294,6 +294,7 @@ def save_model_results(
     if metrics is not None:
         metrics_path = directory / "metrics.csv"
         metrics.to_csv(metrics_path, index=False)
+    per_woman_metrics(predictions, DECISION_THRESHOLD).to_csv(directory / "per_woman_metrics.csv", index=False)
     return prediction_path, summary_path, metrics_path
 
 
@@ -443,27 +444,78 @@ def _prediction_frame(
     return piece
 
 
-def _score_predictions(group: pd.DataFrame, model: str, feature_set: str, threshold: float) -> dict[str, object]:
-    """F2, fertile-window miss rate, Brier score, and how early the first alert arrives."""
-    label = group["fertile_window"].astype(int)
-    called = group["probability"] >= threshold
+def _binary_counts(label: pd.Series, called: pd.Series) -> tuple[int, int, int]:
+    """True positives, false positives, and false negatives for one set of days."""
     true_positive = int((called & label.eq(1)).sum())
     false_positive = int((called & label.eq(0)).sum())
     false_negative = int((~called & label.eq(1)).sum())
+    return true_positive, false_positive, false_negative
+
+
+def _f2_from_counts(true_positive: int, false_positive: int, false_negative: int) -> float:
+    """F2 from counts. Misses weigh more than extra alerts. No positives and no fertile days scores 0."""
     precision = true_positive / (true_positive + false_positive) if true_positive + false_positive else 0.0
     recall = true_positive / (true_positive + false_negative) if true_positive + false_negative else 0.0
     beta_squared = F_BETA ** 2
     denominator = beta_squared * precision + recall
-    f2 = (1 + beta_squared) * precision * recall / denominator if denominator else 0.0
+    if denominator == 0:
+        return 0.0
+    return (1 + beta_squared) * precision * recall / denominator
+
+
+def _woman_scores(group: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    """F2 and Brier for each woman, using only her held-out days."""
+    rows: list[dict[str, object]] = []
+    for participant_id, woman in group.groupby("participant_id", sort=False):
+        label = woman["fertile_window"].astype(int)
+        called = woman["probability"] >= threshold
+        true_positive, false_positive, false_negative = _binary_counts(label, called)
+        rows.append(
+            {
+                "participant_id": participant_id,
+                "n_days": int(len(woman)),
+                "n_fertile_days": int(label.sum()),
+                "f2": _f2_from_counts(true_positive, false_positive, false_negative),
+                "brier": float(((woman["probability"] - label) ** 2).mean()),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def per_woman_metrics(
+    predictions: pd.DataFrame,
+    threshold: float = DECISION_THRESHOLD,
+) -> pd.DataFrame:
+    """One F2 and one Brier per held-out woman, for each model and feature set."""
+    frames: list[pd.DataFrame] = []
+    grouped = predictions.groupby(["model", "feature_set"], sort=False)
+    for (model, feature_set), group in grouped:
+        women = _woman_scores(group, threshold)
+        women.insert(0, "model", model)
+        women.insert(1, "feature_set", feature_set)
+        women.insert(2, "threshold", threshold)
+        frames.append(women)
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def _score_predictions(group: pd.DataFrame, model: str, feature_set: str, threshold: float) -> dict[str, object]:
+    """Macro F2 and Brier across women. Miss rate, lead, and no-alert stay pooled by day or cycle."""
+    label = group["fertile_window"].astype(int)
+    called = group["probability"] >= threshold
+    true_positive, false_positive, false_negative = _binary_counts(label, called)
+    women = _woman_scores(group, threshold)
     leads = _onset_lead_times(group, threshold)
     detected = leads.dropna()
     return {
         "model": model,
         "feature_set": feature_set,
         "threshold": threshold,
-        "f2": f2,
+        "f2": float(women["f2"].mean()) if len(women) else float("nan"),
         "false_negative_rate": false_negative / (true_positive + false_negative) if true_positive + false_negative else float("nan"),
-        "brier": float(((group["probability"] - label) ** 2).mean()),
+        "brier": float(women["brier"].mean()) if len(women) else float("nan"),
+        "n_women": int(len(women)),
         "median_onset_lead_days": float(detected.median()) if len(detected) else float("nan"),
         "ovulatory_cycles": int(len(leads)),
         "cycles_without_alert": int(leads.isna().sum()),

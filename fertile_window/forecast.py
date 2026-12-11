@@ -12,7 +12,8 @@ hormones also sees E3G, LH, and PdG. Neither one sees the rest of the open cycle
 
 Training scores one cycle at a time. The other women stay in the fit, and so
 do this woman's finished cycles. Those finished cycles also enter the ovulation-day
-blend and supply the shape of the expected hormone and wearable curves.
+blend. The expected curves blend her finished cycles with the other women, and
+more of her cycles pull that shape toward her.
 The first cycle has no earlier curve, so it uses the other participants. For
 each day already reached, the last days through today raise
 or lower that shape. A new day can move the curve.
@@ -113,6 +114,7 @@ def _fit_past_cycles(
     survival_parts: list[pd.DataFrame] = []
     weight_parts: list[pd.DataFrame] = []
     checked_blend = False
+    checked_curve = False
     cycle_start = frame.reset_index().groupby(["participant_id", "cycle_id"], sort=False)["day_in_study"].min()
     for number, ((participant_id, cycle_id), start) in enumerate(cycle_start.items(), start=1):
         print(f"Held-out cycle {participant_id}/{cycle_id} ({number} of {len(cycle_start)})", flush=True)
@@ -126,11 +128,17 @@ def _fit_past_cycles(
         template = signal_template(train)
         luteal_length = float(models["past cycles"]["fill"]["past_luteal_mean"])
         seen = pd.concat([history, test]).sort_index()
-        shapes = earlier_cycle_shapes(seen)
+        shapes, counts = earlier_cycle_shapes(seen)
         _assert_earlier_cycle_supplies_the_shape(seen, shapes)
-        curves = expected_future_levels(predicted, test, template, luteal_length, shapes)
+        shrinkage = _level_shrinkage(train)
+        curves = expected_future_levels(predicted, test, template, luteal_length, shapes, counts, shrinkage)
         if number == 1:
-            _assert_curve_ignores_later_days(test, predicted, template, luteal_length, shapes)
+            _assert_curve_ignores_later_days(test, predicted, template, luteal_length, shapes, counts, shrinkage)
+        if not checked_curve:
+            key = (participant_id, int(cycle_id))
+            if key in shapes:
+                _assert_curve_blends_with_other_women(template, shapes[key], counts[key], shrinkage)
+                checked_curve = True
         ridge_parts.append(predicted)
         trajectory_parts.append(curves)
         weight_parts.append(_fold_weights(models, participant_id))
@@ -274,10 +282,13 @@ def signal_template(frame: pd.DataFrame) -> pd.DataFrame:
     return ovulatory.groupby("relative_day")[TRAJECTORY_SIGNALS].median()
 
 
-def earlier_cycle_shapes(frame: pd.DataFrame) -> dict[tuple[object, int], pd.DataFrame]:
-    """Median curve of this person's finished cycles, keyed by the later cycle that may use it."""
+def earlier_cycle_shapes(
+    frame: pd.DataFrame,
+) -> tuple[dict[tuple[object, int], pd.DataFrame], dict[tuple[object, int], pd.DataFrame]]:
+    """Median curve and cycle counts from finished cycles, keyed by the later cycle that may use them."""
     daily = frame.reset_index()
     shapes: dict[tuple[object, int], pd.DataFrame] = {}
+    counts: dict[tuple[object, int], pd.DataFrame] = {}
     past: list[pd.DataFrame] = []
     current: object = None
     grouped = daily.groupby(["participant_id", "cycle_id"], sort=True)
@@ -287,9 +298,11 @@ def earlier_cycle_shapes(frame: pd.DataFrame) -> dict[tuple[object, int], pd.Dat
             past = []
         shape = _shape_from_cycles(past)
         if shape is not None:
-            shapes[(participant_id, int(cycle_id))] = shape
+            key = (participant_id, int(cycle_id))
+            shapes[key] = shape
+            counts[key] = _counts_from_cycles(past)
         past.append(cycle.sort_values("cycle_day"))
-    return shapes
+    return shapes, counts
 
 
 def expected_future_levels(
@@ -298,15 +311,19 @@ def expected_future_levels(
     template: pd.DataFrame,
     luteal_length: float,
     shapes: dict[tuple[object, int], pd.DataFrame] | None = None,
+    counts: dict[tuple[object, int], pd.DataFrame] | None = None,
+    shrinkage: dict[str, float] | None = None,
 ) -> pd.DataFrame:
     """For each day reached, write the expected curve for the days still ahead."""
     observed = frame.reset_index()[["participant_id", "cycle_id", "cycle_day", *TRAJECTORY_SIGNALS]]
     personal = {} if shapes is None else shapes
+    personal_counts = {} if counts is None else counts
     rows: list[dict[str, object]] = []
     grouped = predictions.groupby(["participant_id", "cycle_id", "feature_set"], sort=False)
     for (participant_id, cycle_id, feature_set), forecast in grouped:
         cycle = observed[(observed["participant_id"] == participant_id) & (observed["cycle_id"] == cycle_id)]
-        curve = _curve_for_cycle(template, personal.get((participant_id, int(cycle_id))))
+        key = (participant_id, int(cycle_id))
+        curve = _curve_for_cycle(template, personal.get(key), personal_counts.get(key), shrinkage)
         allowed = _adjustable_signals(str(feature_set))
         for _, today in forecast.iterrows():
             as_of = int(today["cycle_day"])
@@ -646,8 +663,8 @@ def _template_level(template: pd.DataFrame, relative: float, adjustment: dict[st
     return levels
 
 
-def _shape_from_cycles(cycles: list[pd.DataFrame]) -> pd.DataFrame | None:
-    """Median level at each day relative to ovulation. Anovulatory cycles have no shape to copy."""
+def _ovulatory_blocks(cycles: list[pd.DataFrame]) -> list[pd.DataFrame]:
+    """Finished ovulatory cycles, with each row labeled by its day relative to ovulation."""
     pieces: list[pd.DataFrame] = []
     for cycle in cycles:
         ovulation = _cycle_ovulation(cycle)
@@ -656,24 +673,102 @@ def _shape_from_cycles(cycles: list[pd.DataFrame]) -> pd.DataFrame | None:
         block = cycle.copy()
         block["relative_day"] = block["cycle_day"].astype(int) - ovulation
         pieces.append(block)
+    return pieces
+
+
+def _shape_from_cycles(cycles: list[pd.DataFrame]) -> pd.DataFrame | None:
+    """Median level at each day relative to ovulation. Anovulatory cycles have no shape to copy."""
+    pieces = _ovulatory_blocks(cycles)
     if not pieces:
         return None
     return pd.concat(pieces, ignore_index=True).groupby("relative_day")[TRAJECTORY_SIGNALS].median()
 
 
-def _curve_for_cycle(population: pd.DataFrame, personal: pd.DataFrame | None) -> pd.DataFrame:
-    """Use the person's earlier cycles where they have a value, and the other participants elsewhere."""
+def _counts_from_cycles(cycles: list[pd.DataFrame]) -> pd.DataFrame:
+    """How many finished cycles supply a value at each day relative to ovulation."""
+    pieces = _ovulatory_blocks(cycles)
+    return pd.concat(pieces, ignore_index=True).groupby("relative_day")[TRAJECTORY_SIGNALS].count()
+
+
+def _level_shrinkage(frame: pd.DataFrame) -> dict[str, float]:
+    """Cycles of hers that weigh as much as the other women, estimated separately for each signal."""
+    daily = frame.reset_index()
+    ovulatory = daily[daily["ovulation_day"].notna()].copy()
+    ovulatory["relative_day"] = ovulatory["cycle_day"].astype(int) - ovulatory["ovulation_day"].astype(int)
+    shrinkage: dict[str, float] = {}
+    for signal in TRAJECTORY_SIGNALS:
+        values = ovulatory.dropna(subset=[signal])
+        repeated = values.groupby(["participant_id", "relative_day"])[signal].agg(["count", "var"])
+        repeated = repeated[repeated["count"] > 1]
+        within = float(repeated["var"].mean()) if len(repeated) else 0.0
+        day_between: list[float] = []
+        for _, block in values.groupby("relative_day"):
+            women = block.groupby("participant_id")[signal].agg(["mean", "count"])
+            if len(women) < 3:
+                continue
+            between = float(women["mean"].var(ddof=1)) - within / float(women["count"].mean())
+            day_between.append(max(between, 0.0))
+        between = float(np.mean(day_between)) if day_between else 0.0
+        shrinkage[signal] = within / between if between > 1e-6 else 1e6
+    return shrinkage
+
+
+def _curve_for_cycle(
+    population: pd.DataFrame,
+    personal: pd.DataFrame | None,
+    counts: pd.DataFrame | None,
+    shrinkage: dict[str, float] | None,
+) -> pd.DataFrame:
+    """Blend her finished cycles with the other women. More of her cycles pull the shape toward her."""
     if personal is None or personal.empty:
         return population
+    if shrinkage is None or counts is None:
+        raise RuntimeError("A personal curve was supplied without a shrinkage weight.")
     combined = population.copy()
     for day, row in personal.iterrows():
         if day not in combined.index:
             combined.loc[day] = row
             continue
         for signal in TRAJECTORY_SIGNALS:
-            if pd.notna(row[signal]):
-                combined.at[day, signal] = float(row[signal])
+            hers = row[signal]
+            if pd.isna(hers):
+                continue
+            others = combined.at[day, signal]
+            if pd.isna(others):
+                combined.at[day, signal] = float(hers)
+                continue
+            n = float(counts.at[day, signal])
+            tau = float(shrinkage[signal])
+            combined.at[day, signal] = (n * float(hers) + tau * float(others)) / (n + tau)
     return combined.sort_index()
+
+
+def _assert_curve_blends_with_other_women(
+    population: pd.DataFrame,
+    personal: pd.DataFrame,
+    counts: pd.DataFrame,
+    shrinkage: dict[str, float],
+) -> None:
+    """One finished cycle pulls the shape toward her without replacing the other women."""
+    curve = _curve_for_cycle(population, personal, counts, shrinkage)
+    for signal, tau in shrinkage.items():
+        if not np.isfinite(tau) or tau <= 0:
+            continue
+        for day in personal.index:
+            if day not in population.index or day not in curve.index:
+                continue
+            hers = personal.at[day, signal]
+            others = population.at[day, signal]
+            blended = curve.at[day, signal]
+            if pd.isna(hers) or pd.isna(others) or abs(float(hers) - float(others)) < 1e-6:
+                continue
+            low, high = sorted((float(hers), float(others)))
+            if not low - 1e-6 <= float(blended) <= high + 1e-6:
+                raise RuntimeError("The blended curve left the range between her cycle and the other women.")
+            if abs(float(blended) - float(hers)) < 1e-8:
+                raise RuntimeError("The curve copied her cycle and left the other women out.")
+            return
+    raise RuntimeError("No day was available to check the curve blend.")
 
 
 def _assert_earlier_cycle_supplies_the_shape(
@@ -703,13 +798,15 @@ def _assert_curve_ignores_later_days(
     template: pd.DataFrame,
     luteal_length: float,
     shapes: dict[tuple[object, int], pd.DataFrame],
+    counts: dict[tuple[object, int], pd.DataFrame],
+    shrinkage: dict[str, float],
 ) -> None:
     """The curve drawn on day 3 does not change when later measurements of the open cycle are removed."""
-    original = expected_future_levels(predictions, frame, template, luteal_length, shapes)
+    original = expected_future_levels(predictions, frame, template, luteal_length, shapes, counts, shrinkage)
     masked = frame.copy()
     later = masked.index.get_level_values("cycle_day") > 3
     masked.loc[later, TRAJECTORY_SIGNALS] = np.nan
-    rebuilt = expected_future_levels(predictions, masked, template, luteal_length, shapes)
+    rebuilt = expected_future_levels(predictions, masked, template, luteal_length, shapes, counts, shrinkage)
     columns = ["participant_id", "cycle_id", "feature_set", "cycle_day", *TRAJECTORY_SIGNALS]
     left = original.loc[original["as_of_day"] == 3, columns].sort_values(columns[:4]).reset_index(drop=True)
     right = rebuilt.loc[rebuilt["as_of_day"] == 3, columns].sort_values(columns[:4]).reset_index(drop=True)

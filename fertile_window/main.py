@@ -70,7 +70,7 @@ def main() -> None:
         other = group.loc[group["fertile_window"] == 0, "probability"].mean()
         print(f"{model:<16} {feature_set:<12} {fertile:8.3f} {other:8.3f}")
     metrics = evaluate_asymmetric_metrics(predictions)
-    print("Step 4 — safety score at probability 0.5 (higher F2 is better, lower miss rate and Brier are better)")
+    print("Step 4 — F2 and Brier are the unweighted mean across women. Miss rate, lead, and no-alert stay pooled.")
     print(f"{'model':<16} {'features':<12} {'F2':>6} {'miss':>6} {'Brier':>7} {'lead':>6} {'no alert':>8}")
     for row in metrics.itertuples(index=False):
         print(
